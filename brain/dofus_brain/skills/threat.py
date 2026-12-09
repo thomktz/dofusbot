@@ -13,16 +13,40 @@ brain/data/monsters.json (learned in game; unknown values are null):
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
+from typing import Callable
 
 from ..game.grid import Grid
 from ..game.state import Fighter
 from ..textnorm import norm
-from .spellmodel import ELEMENTS
+from .spellmodel import ELEMENTS, SpellModel, Zone, can_target, evaluate_cast, zone_cells
 
 DEFAULT_ATTACK = {"min_range": 1, "max_range": 1, "los": True, "damage": 12.0}
 DEFAULT_MP = 3
+
+
+def observed_enemy_turn_damage(events: list[dict], player_id: int) -> dict[int, float]:
+    """Largest observed damage to this player by each actor in one fight turn."""
+    totals: dict[tuple[int, int], float] = {}
+    for event in events:
+        if event.get("kind") in ("context_creation", "fight_result"):
+            totals.clear()
+        if event.get("kind") != "hp_loss" or event.get("target_id") != player_id:
+            continue
+        source, turn = event.get("source_id"), event.get("turn")
+        if source is None or turn is None or source == player_id:
+            continue
+        try:
+            key = (int(source), int(turn))
+            totals[key] = totals.get(key, 0.0) + max(0.0, float(event.get("hp_loss") or 0))
+        except (TypeError, ValueError):
+            continue
+    observed: dict[int, float] = {}
+    for (source, _turn), damage in totals.items():
+        observed[source] = max(observed.get(source, 0.0), damage)
+    return observed
 
 
 def _empty_entry() -> dict:
@@ -31,9 +55,12 @@ def _empty_entry() -> dict:
 
 
 class MonsterBook:
-    def __init__(self, data: dict | None = None, path: Path | None = None):
+    def __init__(self, data: dict | None = None, path: Path | None = None, *,
+                 attack_models: Callable[[int, int | None], tuple[SpellModel, ...]] | None = None):
         self.path = path
         self.monsters: dict[str, dict] = dict((data or {}).get("monsters", {}))
+        self._load_attack_models = attack_models
+        self._attack_models: dict[tuple[int, int | None], tuple[SpellModel, ...]] = {}
 
     @classmethod
     def load(cls, path: Path) -> "MonsterBook":
@@ -89,6 +116,10 @@ class MonsterBook:
         m = self.get(f.name)
         if m:
             out.update(m.get("resistances") or {})
+        for element in ELEMENTS:
+            value = f.characteristics.get(f"{element}_resistance")
+            if value is not None:
+                out[element] = float(value)
         return out
 
     def attack(self, name: str) -> dict:
@@ -103,7 +134,88 @@ class MonsterBook:
         if f.pm is not None:
             return int(f.pm)
         m = self.get(f.name) or {}
-        return int(m.get("mp") or DEFAULT_MP)
+        mp = m.get("mp")
+        return int(mp) if mp is not None else DEFAULT_MP
+
+    def spells(self, f: Fighter) -> tuple[SpellModel, ...]:
+        monster_id = f.characteristics.get("monster_id")
+        if self._load_attack_models is None or monster_id is None:
+            return ()
+        grade = f.characteristics.get("monster_grade")
+        key = (int(monster_id), int(grade) if grade is not None else None)
+        if key not in self._attack_models:
+            self._attack_models[key] = self._load_attack_models(*key)
+        return self._attack_models[key]
+
+
+def _spell_threat(grid: Grid, enemy: Fighter, player: Fighter, spells: tuple[SpellModel, ...],
+                  reach: dict[int, int], targets: list[int], occupied: set[int],
+                  sight: set[int], blocked: set[int], observed: float, mp: int) -> dict[int, float]:
+    budget = enemy.pa
+    bonus_range = int(enemy.characteristics.get("range", 0))
+    resist = {element: player.characteristics.get(f"{element}_resistance") for element in ELEMENTS}
+    spells = tuple(spell for spell in spells if budget is None or spell.pa <= budget)
+
+    @lru_cache(maxsize=256)
+    def affordable_damage(values: tuple[float, ...]) -> float:
+        if budget is None:
+            return max(values, default=0.0)
+        totals = [0.0] * (budget + 1)
+        for spell, value in zip(spells, values):
+            if not value:
+                continue
+            limit = min(budget // spell.pa, spell.per_turn, spell.per_target if spell.zone.size == 0 else budget)
+            if spell.cooldown:
+                limit = min(limit, 1)
+            for _ in range(limit):
+                for ap in range(budget, spell.pa - 1, -1):
+                    totals[ap] = max(totals[ap], totals[ap - spell.pa] + value)
+        return totals[-1]
+
+    push_spell = [any(effect.kind == "push" for effect in spell.effects) for spell in spells]
+    direct_damage: dict[tuple[int, bool], float] = {}
+    result = {}
+    for cell in targets:
+        victim = replace(player, cell=cell, team="enemy")
+        actors = (occupied - {enemy.cell}) | {cell}
+        # A cast can hit the player from an adjacent target tile or be centered
+        # on the caster. Enumerate centers around the player for area attacks.
+        centers = [zone_cells(grid, cell, cell, Zone("circle", spell.zone.size))
+                   if spell.zone.size else [cell] for spell in spells]
+        best = 0.0
+        threatened = False
+        origins = grid.reachable(enemy.cell, mp, blocked, actors) if cell in reach else reach
+        for origin in origins:
+            caster = replace(enemy, cell=origin, team="ally")
+            cast_occupied = actors | {origin}
+            values = []
+            for index, (spell, options) in enumerate(zip(spells, centers)):
+                damage = 0.0
+                for center in options:
+                    if center in blocked and center not in cast_occupied:
+                        continue
+                    if not can_target(grid, spell, origin, center, sight | cast_occupied, cast_occupied,
+                                      stat_range=bonus_range):
+                        continue
+                    if spell.zone.size and cell not in zone_cells(grid, origin, center, spell.zone):
+                        continue
+                    threatened = True
+                    key = (index, grid.distance(origin, cell) <= 1)
+                    value = direct_damage.get(key)
+                    if value is None or push_spell[index]:
+                        cast = evaluate_cast(grid, spell, caster, center, [victim], blocked | cast_occupied,
+                                             lambda _: resist, int(enemy.characteristics.get("level", 1)))
+                        value = cast.total_enemy_damage()
+                        if not push_spell[index]:
+                            direct_damage[key] = value
+                    damage = max(damage, value)
+                    if not push_spell[index]:
+                        break
+                values.append(damage)
+            best = max(best, affordable_damage(tuple(values)))
+        if threatened:
+            result[cell] = max(best, observed)
+    return result
 
 
 @dataclass
@@ -120,18 +232,32 @@ class ThreatMap:
 
     @classmethod
     def build(cls, grid: Grid, enemies: list[Fighter], blocked: set[int], occupied: set[int],
-              book: MonsterBook | None = None, cells: list[int] | None = None) -> "ThreatMap":
+              book: MonsterBook | None = None, cells: list[int] | None = None,
+              los_blocked: list[int] | None = None, player: Fighter | None = None) -> "ThreatMap":
         book = book or MonsterBook()
         targets = cells if cells is not None else list(range(grid.n_cells))
-        blockers = set(blocked) | occupied
+        sight = set(los_blocked) if los_blocked is not None else set(blocked)
+        blockers = sight | occupied
         by_enemy: dict[str, dict[int, float]] = {}
         for e in enemies:
             if e.cell is None or (e.hp is not None and e.hp <= 0):
                 continue
+            observed = float(e.characteristics.get("observed_turn_damage") or 0)
+            mp = book.mp(e)
+            reach = grid.reachable(e.cell, mp, blocked, occupied - {e.cell})
+            if e.characteristics.get("lethal_melee"):
+                damage = 2 * max(float((player.hp_max or player.hp or 100) if player else 100), observed)
+                by_enemy[e.id] = {cell: damage for cell in targets
+                                  if any(grid.distance(origin, cell) == 1 for origin in reach)}
+                continue
+            spells = book.spells(e) if player is not None else ()
+            if spells:
+                by_enemy[e.id] = _spell_threat(grid, e, player, spells, reach, targets,
+                                               occupied, sight, blocked, observed, mp)
+                continue
             atk = book.attack(e.name)
             lo, hi = int(atk["min_range"]), int(atk["max_range"])
-            dmg = float(atk["damage"])
-            reach = grid.reachable(e.cell, book.mp(e), blocked, occupied - {e.cell})
+            dmg = max(float(atk["damage"]), observed)
             m: dict[int, float] = {}
             for c in targets:
                 for r in reach:

@@ -152,6 +152,7 @@ class KillSwitchMonitor:
         interval: float = 0.02,
         corner_zone: float = 3.0,
         corner_anytime: bool = True,
+        corner_enabled: bool = True,
     ):
         self.ks = killswitch
         self.get_mouse = get_mouse
@@ -160,6 +161,7 @@ class KillSwitchMonitor:
         self.interval = interval
         self.corner_zone = corner_zone
         self.corner_anytime = corner_anytime
+        self.corner_enabled = corner_enabled
         self._displays: list[Rect] = []
         self._displays_at = 0.0
         self._stop = threading.Event()
@@ -183,7 +185,7 @@ class KillSwitchMonitor:
                 and self.ks.expected_mouse is not None
                 and distance(pos, self.ks.expected_mouse) < 1.0
             )
-            if (self.corner_anytime or self.ks.action_running) and not ours:
+            if self.corner_enabled and (self.corner_anytime or self.ks.action_running) and not ours:
                 if point_in_corner(pos[0], pos[1], self._displays, self.corner_zone):
                     self.ks.trip("mouse slammed into the top-left screen corner")
             self.ks.check_user_mouse(pos)

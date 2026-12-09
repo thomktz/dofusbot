@@ -8,13 +8,54 @@ from __future__ import annotations
 
 import itertools
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from ..game.grid import Grid
 from ..game.state import Fighter, FightState, GameState
 from ..planner import PlanContext, PlannedStep, StepResult
 from . import Outcome, StepOrOutcome, wait
+
+
+def kite_placement(result: dict) -> tuple[int, int, int] | None:
+    """Return original cell, safer legal cell and placement packet offset."""
+    fight = result.get("fight") or {}
+    placement = fight.get("placement") or {}
+    sides = placement.get("sides") or []
+    character_id = (result.get("character") or {}).get("entity_id")
+    fighters = [fighter for fighter in fight.get("fighters") or () if fighter.get("alive") is not False]
+    own = next((fighter for fighter in fighters if fighter.get("id") == character_id), {})
+    cell, team = own.get("cell"), own.get("team")
+    if len(sides) != 2 or team is None or sum(cell in side for side in sides) != 1:
+        return None
+    own_side, enemy_side = sides if cell in sides[0] else sides[::-1]
+    grid = Grid()
+    enemies = {fighter["cell"] for fighter in fighters if fighter.get("team") not in (None, team)
+               and fighter.get("cell") in enemy_side}
+    if not enemies:
+        return None
+    occupied = {fighter.get("cell") for fighter in fighters if fighter.get("id") != character_id}
+    terrain = result.get("terrain") or {}
+    walkable = terrain.get("walkable_cells")
+    blocked = set(fight.get("dynamic_blocked") or ())
+    paths = []
+    if fight.get("map_confirmed") and terrain.get("map_id") == fight.get("map_id") and isinstance(walkable, list):
+        blocked.update(set(range(grid.n_cells)) - set(walkable))
+        paths = [grid.reachable(enemy, grid.n_cells, blocked) for enemy in sorted(enemies)]
+    legal = [position for position in own_side if position not in occupied and position not in blocked]
+    if not legal:
+        return None
+
+    def score(position):
+        threat = min((distances.get(position, grid.n_cells) for distances in paths), default=0)
+        separation = min(grid.distance(position, enemy) for enemy in enemies)
+        exits = sum(adjacent not in blocked and adjacent not in occupied for adjacent in grid.neighbours(position))
+        return threat, separation, exits, position == cell, -position
+
+    # A missing terrain record for our already-occupied starting cell
+    # must not force a move that gives up distance.
+    best = max([cell, *legal], key=score)
+    return cell, best, placement["offset"]
 
 
 @dataclass(frozen=True)
@@ -66,6 +107,257 @@ def models_for(cfg: dict, character_class: str, config_dir=None) -> tuple[str, l
         except (TypeError, KeyError, ValueError):
             continue  # incomplete or unknown entry: never guessed into the solver
     return role, out
+
+
+def _model_live_offensive_spell(details: dict, key: str, *, enemy_threat: bool = False):
+    """Model class-independent damage spells from the installed game data.
+
+    Unknown effects remain unknown; only supported damage and geometry are
+    turned into tactical predictions. A spell whose damage uses mixed or
+    unsupported zones cannot be represented by our one-zone model yet.
+    """
+    from .spellmodel import Effect, SpellModel, Targeting, Zone
+
+    name = details.get("name")
+    pa, lo, hi = details.get("ap_cost"), details.get("min_range"), details.get("range")
+    if not name or details.get("states_criterion") or not all(isinstance(v, int) for v in (pa, lo, hi)) or pa <= 0 or lo < 0 or hi < lo:
+        return None
+    elements = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral"}
+    shapes = {80: "single", 84: "perpendicular", 88: "cross", 67: "circle"}
+    effects = []
+    modelled_actions: set[int] = set()
+    zone = None
+    raw_effects = details.get("effects")
+    if not isinstance(raw_effects, list):
+        return None
+    for raw in raw_effects:
+        if not isinstance(raw, dict) or raw.get("action_id") not in elements:
+            continue
+        trigger = raw.get("triggers")
+        turn_damage = enemy_threat and trigger in {"TB", "TE"} and (raw.get("duration") or 0) > 0
+        if (trigger not in (None, "", "I") and not turn_damage) or raw.get("delay"):
+            if enemy_threat:
+                continue
+            return None
+        mask = str(raw.get("target_mask") or "")
+        if mask and "A" not in mask:
+            continue
+        shape_data = raw.get("zone") or {}
+        shape_id = shape_data.get("shape")
+        shape = shapes.get(shape_id)
+        size = shape_data.get("param1")
+        minimum_radius = shape_data.get("param2") or 0
+        if shape is None or not isinstance(size, int) or size < 0 or minimum_radius != 0:
+            return None
+        parsed_zone = Zone(shape, 0 if shape == "single" else size)
+        if zone is not None and zone != parsed_zone:
+            return None
+        zone = parsed_zone
+        low, high = raw.get("min"), raw.get("max")
+        if turn_damage and high == 0:
+            high = low
+        if not isinstance(low, (int, float)) or not isinstance(high, (int, float)) or low <= 0 or high < low:
+            return None
+        critical = next((item for item in details.get("critical_effects") or []
+                         if item.get("action_id") == raw["action_id"]
+                         and isinstance(item.get("min"), (int, float))
+                         and isinstance(item.get("max"), (int, float))
+                         and 0 < item["min"] <= item["max"]), None)
+        effects.append(Effect("damage", elements[raw["action_id"]], float(low), float(high),
+                              crit_min=float(critical["min"]) if critical else None,
+                              crit_max=float(critical["max"]) if critical else None))
+        modelled_actions.add(raw["action_id"])
+    if not effects or zone is None:
+        return None
+    # Recognized movement/point-removal effects are deliberately limited to
+    # actions whose target and magnitude match the damage zone.
+    for raw in raw_effects:
+        if not isinstance(raw, dict):
+            continue
+        action = raw.get("action_id")
+        kind = {5: "push", 1079: "ap_remove"}.get(action)
+        value = raw.get("min")
+        effect_zone = raw.get("zone") or {}
+        shape = shapes.get(effect_zone.get("shape"))
+        size = effect_zone.get("param1")
+        mask = str(raw.get("target_mask") or "")
+        if (kind and isinstance(value, int) and value > 0 and shape is not None
+                and isinstance(size, int) and size >= 0 and not (effect_zone.get("param2") or 0)
+                and Zone(shape, 0 if shape == "single" else size) == zone
+                and raw.get("triggers") in (None, "", "I") and not raw.get("delay")
+                and (not mask or "A" in mask)):
+            effects.append(Effect(kind, value=value, turns=max(0, int(raw.get("duration") or 0))))
+            modelled_actions.add(action)
+    targeting = Targeting(min_range=lo, max_range=hi, boostable=bool(details.get("range_modifiable")),
+                          line=bool(details.get("cast_in_line")), diagonal=bool(details.get("cast_in_diagonal")),
+                          los=bool(details.get("requires_los")), needs_target=bool(details.get("needs_target")))
+    return SpellModel(name=str(name), key=key, pa=pa, targeting=targeting, zone=zone, effects=effects,
+                      cooldown=max(0, int(details.get("min_cast_interval") or 0), int(details.get("global_cooldown") or 0)),
+                      per_turn=int(details.get("max_cast_turn") or 99),
+                      per_target=int(details.get("max_cast_target") or 99), verified=True,
+                      crit=max(0.0, min(1.0, float(details.get("critical_hit_probability") or 0) / 100)),
+                      spell_id=int(details["spell_id"]) if details.get("spell_id") is not None else None,
+                      initial_cooldown=max(0, int(details.get("initial_cooldown") or 0)),
+                      unmodelled_effects=tuple(sorted({raw["action_id"] for raw in raw_effects
+                          if isinstance(raw, dict) and isinstance(raw.get("action_id"), int)
+                          and raw["action_id"] not in modelled_actions})))
+
+
+def monster_attack_models(details: tuple[dict, ...]):
+    # Estimate one poison tick at the real cast range. Player spell damage
+    # still requires an immediate, supported effect for planning a kill.
+    return tuple(model for spell in details
+                 if (model := _model_live_offensive_spell(spell, "", enemy_threat=True)) is not None)
+
+
+def _model_live_survival_beacon(details: dict, key: str):
+    from .spellmodel import Effect, SpellModel, SURVIVAL_BEACON_MONSTER_ID, Targeting
+
+    if details.get("spell_id") != 32474 or details.get("states_criterion"):
+        return None
+    effects = details.get("effects") or []
+    if not any(effect.get("action_id") == 181 and effect.get("min") == SURVIVAL_BEACON_MONSTER_ID
+               for effect in effects):
+        return None
+    lifetime = next((effect["delay"] for effect in effects
+                     if effect.get("action_id") == 141 and isinstance(effect.get("delay"), int) and effect["delay"] > 0), None)
+    pa, lo, hi = details.get("ap_cost"), details.get("min_range"), details.get("range")
+    if lifetime is None or not all(isinstance(v, int) for v in (pa, lo, hi)) or not (pa > 0 and 0 <= lo <= hi):
+        return None
+    return SpellModel(
+        name=details["name"], key=key, pa=pa, spell_id=32474, verified=True, per_turn=1,
+        targeting=Targeting(min_range=lo, max_range=hi, free_cell=True, los=bool(details.get("requires_los")),
+                            line=bool(details.get("cast_in_line")), diagonal=bool(details.get("cast_in_diagonal"))),
+        effects=[Effect("survival_beacon", turns=lifetime)],
+        cooldown=max(int(details.get("min_cast_interval") or 0), int(details.get("global_cooldown") or 0)),
+        initial_cooldown=int(details.get("initial_cooldown") or 0),
+    )
+
+
+def live_spell_models(models: list, spells: list[dict], shortcuts: list[dict], keys: list[str]) -> list:
+    """Join verified models to this character's live learned spells and bar.
+
+    A saved class config describes spell effects, not which spells this
+    particular character learned or which shortcut currently selects them.
+    When protocol lists are unavailable, preserve the configured fallback;
+    when provided, never treat an absent/unavailable entry as learned.
+    """
+    from ..textnorm import norm
+
+    learned = {norm(str(spell.get("name") or "")): spell for spell in spells
+               if spell.get("name") and spell.get("available") is not False}
+    by_id = {int(spell["spell_id"]): spell for spell in spells if spell.get("spell_id") is not None}
+    main_bar = [shortcut for shortcut in shortcuts if shortcut.get("kind") == "spell"
+                and shortcut.get("bar") == 1 and shortcut.get("spell_id") is not None]
+    out = []
+    for model in models:
+        if not model.verified:
+            continue
+        name = norm(model.name)
+        live = learned.get(name)
+        if spells and live is None:
+            continue
+        if shortcuts:
+            matches = [item for item in main_bar
+                       if norm(str(item.get("name") or (by_id.get(int(item["spell_id"])) or {}).get("name") or "")) == name]
+            if live is not None and live.get("spell_id") is not None:
+                matches = [item for item in matches if int(item["spell_id"]) == int(live["spell_id"])]
+            details = next((item for item in matches if type(item.get("slot")) is int
+                            and 0 <= item["slot"] < len(keys) and keys[item["slot"]]), None)
+            if details is None:
+                continue
+            slot = details["slot"]
+            if details.get("states_criterion"):
+                continue
+            targeting = model.targeting
+            target_updates = {}
+            for live_key, model_key in (("min_range", "min_range"), ("range", "max_range"),
+                                        ("requires_los", "los"), ("cast_in_line", "line"),
+                                        ("cast_in_diagonal", "diagonal"), ("range_modifiable", "boostable"),
+                                        ("needs_target", "needs_target")):
+                if details.get(live_key) is not None:
+                    target_updates[model_key] = details[live_key]
+            if target_updates:
+                targeting = replace(targeting, **target_updates)
+            effects = list(model.effects)
+            # Damage dice and push distances vary by spell rank and game
+            # updates. The live spell-bar metadata is loaded from the local
+            # assets for this character's actual spell level.
+            element_actions = {"water": 96, "earth": 97, "air": 98, "fire": 99, "neutral": 100}
+            live_effects = details.get("effects") or []
+            for index, effect in enumerate(effects):
+                if effect.kind == "damage":
+                    action_id = element_actions.get(effect.element)
+                    live_effect = next((item for item in live_effects if item.get("action_id") == action_id
+                                        and isinstance(item.get("min"), (int, float))
+                                        and isinstance(item.get("max"), (int, float))
+                                        and 0 < item["min"] <= item["max"]), None)
+                    if live_effect:
+                        critical = next((item for item in details.get("critical_effects") or []
+                                         if item.get("action_id") == action_id
+                                         and isinstance(item.get("min"), (int, float))
+                                         and isinstance(item.get("max"), (int, float))
+                                         and 0 < item["min"] <= item["max"]), None)
+                        effects[index] = replace(effect, min=float(live_effect["min"]), max=float(live_effect["max"]),
+                                                 crit_min=float(critical["min"]) if critical else None,
+                                                 crit_max=float(critical["max"]) if critical else None)
+                elif effect.kind == "push":
+                    live_effect = next((item for item in live_effects if item.get("action_id") == 5
+                                        and isinstance(item.get("min"), (int, float)) and item["min"] > 0), None)
+                    if live_effect:
+                        effects[index] = replace(effect, value=int(live_effect["min"]))
+                elif effect.kind in {"range_buff", "min_range_buff"} and name == "tirs eloignes":
+                    # Current game assets encode one per-spell adjustment for
+                    # Tirs Éloignés: action 281 is maximum range, 280 is
+                    # minimum range. These are not cumulative copies of a
+                    # global bonus. When values differ, use the conservative
+                    # bound because the solver cannot yet represent each
+                    # offensive spell's individual modifier.
+                    action_id = 281 if effect.kind == "range_buff" else 280
+                    entries = [item for item in live_effects if item.get("action_id") == action_id
+                               and item.get("target_mask") == "C" and isinstance(item.get("value"), int)]
+                    values = {item["value"] for item in entries}
+                    if values:
+                        value = min(values) if effect.kind == "range_buff" else max(values)
+                    else:
+                        value = effect.value
+                    effects[index] = replace(effect, value=value, turns=1)
+            updates = {"key": str(keys[slot]), "targeting": targeting, "effects": effects,
+                       "spell_id": int(details["spell_id"])}
+            if isinstance(details.get("critical_hit_probability"), (int, float)):
+                updates["crit"] = max(0.0, min(1.0, float(details["critical_hit_probability"]) / 100))
+            if isinstance(details.get("ap_cost"), int) and details["ap_cost"] > 0:
+                updates["pa"] = details["ap_cost"]
+            for live_key, model_key in (("max_cast_turn", "per_turn"), ("max_cast_target", "per_target")):
+                if isinstance(details.get(live_key), int) and details[live_key] > 0:
+                    updates[model_key] = details[live_key]
+            if isinstance(details.get("min_cast_interval"), int) and details["min_cast_interval"] >= 0:
+                updates["cooldown"] = max(details["min_cast_interval"], int(details.get("global_cooldown") or 0))
+            if isinstance(details.get("initial_cooldown"), int) and details["initial_cooldown"] >= 0:
+                updates["initial_cooldown"] = details["initial_cooldown"]
+            out.append(replace(model, **updates))
+        else:
+            out.append(model)
+    # Do not limit the character to a hard-coded class list. Add supported
+    # offensive spells learned by this character and placed on the active
+    # bar, even when no hand-written model exists for their class.
+    represented = {model.spell_id for model in out if model.spell_id is not None}
+    for shortcut in main_bar:
+        spell_id = int(shortcut["spell_id"])
+        live = by_id.get(spell_id)
+        if live is None or live.get("available") is False:
+            continue
+        details = {**shortcut, **{k: v for k, v in live.items() if v is not None}}
+        name = norm(str(details.get("name") or ""))
+        slot = shortcut.get("slot")
+        if not name or spell_id in represented or not isinstance(slot, int) or not 0 <= slot < len(keys) or not keys[slot]:
+            continue
+        key = str(keys[slot])
+        model = _model_live_survival_beacon(details, key) or _model_live_offensive_spell(details, key)
+        if model is not None:
+            out.append(model)
+            represented.add(spell_id)
+    return out
 
 
 def spells_for(cfg: dict, character_class: str, config_dir=None) -> tuple[str, list[Spell]]:
@@ -194,7 +486,8 @@ class FightSolver:
         enemies = [e for e in fight.enemies() if e.cell is not None]
         occupied = {f.cell for f in fight.fighters if f.cell is not None and not f.is_self}
         blockers = set(fight.blocked_cells) | occupied
-        reach = self.grid.reachable(me.cell, max(0, pm), fight.blocked_cells, occupied)
+        reach = self.grid.reachable(me.cell, max(0, pm), fight.blocked_cells, occupied,
+                                    tacklers={int(e.cell) for e in enemies if e.cell is not None})
         safety_w = 2.0 if style == "defensive" else 1.0
         best = TurnPlan(None, score=float("-inf"))
         for cell, steps in reach.items():
@@ -204,7 +497,8 @@ class FightSolver:
             if self.role == "ranged" and left_pm > 0:
                 # kite with the leftover PM after casting
                 occ2 = occupied
-                for c2, s2 in self.grid.reachable(cell, left_pm, fight.blocked_cells, occ2).items():
+                for c2, s2 in self.grid.reachable(cell, left_pm, fight.blocked_cells, occ2,
+                                                   tacklers={int(e.cell) for e in enemies if e.cell is not None}).items():
                     sc = self._safety(c2, enemies)
                     if sc > after_score + 1e-9:
                         after, after_score = (c2 if c2 != cell else None), sc

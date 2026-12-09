@@ -1,5 +1,5 @@
 from dofus_brain.game.grid import Grid
-from dofus_brain.server import dialog_reply_click_point, map_exit_click_point
+from dofus_brain.server import default_capture_interface, dialog_reply_click_point, map_exit_click_point
 
 
 def test_exit_click_is_one_step_outside_the_selected_bottom_edge():
@@ -27,3 +27,8 @@ def test_dialogue_reply_rows_are_centred_and_distinct():
     last = dialog_reply_click_point(1200, 900, 2, 3)
     assert first[0] == middle[0] == last[0] == 600
     assert first[1] < middle[1] < last[1]
+
+
+def test_capture_interface_can_be_explicitly_overridden(monkeypatch):
+    monkeypatch.setenv("DOFUS_NETWORK_INTERFACE", "en7")
+    assert default_capture_interface() == "en7"

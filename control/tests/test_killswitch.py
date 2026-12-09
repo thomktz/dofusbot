@@ -81,7 +81,7 @@ def test_monitor_ignores_our_own_corner_move():
 
 
 def test_monitor_thread_detects_user_move():
-    ks = KillSwitch()
+    ks = KillSwitch(user_move_threshold=40)
     pos = [(100.0, 100.0)]
     mon = KillSwitchMonitor(ks, lambda: pos[0], lambda: [], interval=0.005)
     mon.start()
@@ -91,6 +91,14 @@ def test_monitor_thread_detects_user_move():
             assert ks.wait(1.0)
     finally:
         mon.stop()
+
+
+def test_monitor_can_use_explicit_hotkey_without_corner_trigger():
+    ks = KillSwitch()
+    mon = KillSwitchMonitor(ks, lambda: (0.0, 0.0), lambda: [Rect(0, 0, 100, 100)],
+                            corner_enabled=False)
+    mon.poll_once()
+    assert not ks.tripped
 
 
 def test_keep_on_top_pause_and_suppress():

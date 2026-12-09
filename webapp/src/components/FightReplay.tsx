@@ -2,8 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { NetworkScanResult } from "../protocol";
 import { Panel } from "./ui";
 
-const WALKABLE = new Set([162,176,177,190,191,203,204,205,216,217,218,219,230,231,232,233,244,245,246,247,258,259,261,262,271,272,274,275,285,286,289,297,298,299,300,302,303,311,312,313,314,315,316,317,318,325,326,327,328,329,330,331,340,341,342,343,344,345,353,354,355,356,357,358,368,371,372,373,374,386,387,388,400,401,402,414,415,429,430,443]);
-
 function point(cell: number) {
   const band = Math.floor(cell / 28), offset = cell % 28;
   const half = offset >= 14, col = offset % 14;
@@ -16,6 +14,8 @@ export function FightReplay({ result }: { result: NetworkScanResult | null }) {
   const monsters = result?.fight_monsters ?? [];
   const player = result?.fight_players?.[0];
   const terrain = result?.terrain;
+  const fightMapId = result?.fight?.map_id ?? result?.fight_map_id;
+  const hasCurrentTerrain = terrain?.map_id != null && terrain.map_id === fightMapId && Array.isArray(terrain.walkable_cells);
   const allEvents = result?.fight_events ?? [];
   const firstFighter = allEvents.findIndex((e) => e.kind === "fighter_show");
   const events = firstFighter >= 0 ? allEvents.slice(firstFighter) : allEvents;
@@ -42,10 +42,14 @@ export function FightReplay({ result }: { result: NetworkScanResult | null }) {
   }
 
   const shownMonsters = monsters.filter((_, i) => step >= 1 || i < 1);
-  const cells = Array.from({ length: 560 }, (_, id) => id);
-  const walkable = new Set(terrain?.walkable_cells ?? WALKABLE);
+  // AstraBot draws the canonical 560 Dofus cells, then colours each exact
+  // local asset record by mov/LOS.  Rendering only walkable cells made valid
+  // tactical boards look like arbitrary broken fragments.
+  const cells = hasCurrentTerrain ? Array.from({ length: 560 }, (_, id) => id) : [];
+  const walkable = new Set(terrain?.walkable_cells ?? []);
   const blocked = new Set(terrain?.blocked ?? []);
   const holes = new Set(terrain?.holes ?? []);
+  const losBlocked = new Set(terrain?.los_blocked ?? []);
   const eventCount = Math.max(0, step - 2);
   const visibleEvents = events.slice(0, eventCount);
   const eventSlice = visibleEvents.slice(-8);
@@ -79,7 +83,7 @@ export function FightReplay({ result }: { result: NetworkScanResult | null }) {
     <Panel title="Fight replay" testId="fight-replay" right={<span className="tag acc">map {result?.fight_map_id ?? "—"}</span>}>
       <div className="fight-replay-layout">
         <div className="fight-replay-board">
-          <ReplayCanvas step={step} playerId={player?.entity_id ?? null} playerCell={player?.cell ?? null} monsters={shownMonsters} initialActors={initialActors} actors={actorCells} deadActors={deadActors} cells={cells} walkable={walkable} blocked={blocked} holes={holes} />
+          {hasCurrentTerrain ? <ReplayCanvas step={step} playerId={player?.entity_id ?? null} playerCell={player?.cell ?? null} monsters={shownMonsters} initialActors={initialActors} actors={actorCells} deadActors={deadActors} cells={cells} walkable={walkable} blocked={blocked} holes={holes} losBlocked={losBlocked} /> : <div className="fight-replay-empty"><span className="tag warn">tactical asset pending</span><span className="dim small">No matching asset for fight map {fightMapId ?? "—"}; no board is shown.</span></div>}
         </div>
         <div className="fight-replay-side">
           <div className="fight-replay-step"><span className="tag warn">{step + 1}/{steps.length}</span><span>{steps[step]}</span></div>
@@ -97,7 +101,7 @@ export function FightReplay({ result }: { result: NetworkScanResult | null }) {
           </div>
         </div>
       </div>
-      <div className="dim small">Read-only reconstruction from the latest network capture; colored diamonds are starting cells{terrain?.source_path ? ` · terrain ${terrain.source_path}` : ""}.</div>
+      <div className="dim small">Read-only reconstruction from the exact tactical-map asset; colored diamonds are starting cells{terrain?.source_path ? ` · terrain ${terrain.source_path}` : ""}.</div>
     </Panel>
   );
 }
@@ -106,7 +110,7 @@ function eventDescription(e: NonNullable<NetworkScanResult["fight_events"]>[numb
   return [e.kind, e.turn != null && `T${e.turn}`, e.actor_id != null && `actor ${e.actor_id}`, e.source_id != null && `source ${e.source_id}`, e.target_id != null && `target ${e.target_id}`, e.spell_id != null && `spell ${e.spell_id}`, e.destination_cell != null && `to cell ${e.destination_cell}`, e.hp_loss != null && `-${e.hp_loss} HP`, e.delta != null && `Δ${e.delta}`, e.dead_id != null && `DEAD ${e.dead_id}`, e.start_cell != null && `${e.start_cell}→${e.end_cell}`, e.path_cells && e.path_cells.length > 2 && `${e.path_cells.length} cells`, e.action_id != null && `action ${e.action_id}`, e.effect_codes?.length && `effects ${e.effect_codes.join(",")}`, e.target_cells?.length && `cells ${e.target_cells.join(",")}`].filter(Boolean).join(" · ");
 }
 
-function ReplayCanvas({ step, playerId, playerCell, monsters, initialActors, actors, deadActors, cells, walkable, blocked, holes }: { step: number; playerId: number | null; playerCell: number | null; monsters: NetworkScanResult["fight_monsters"]; initialActors: Map<number, number>; actors: Map<number, number>; deadActors: Set<number>; cells: number[]; walkable: Set<number>; blocked: Set<number>; holes: Set<number> }) {
+function ReplayCanvas({ step, playerId, playerCell, monsters, initialActors, actors, deadActors, cells, walkable, blocked, holes, losBlocked }: { step: number; playerId: number | null; playerCell: number | null; monsters: NetworkScanResult["fight_monsters"]; initialActors: Map<number, number>; actors: Map<number, number>; deadActors: Set<number>; cells: number[]; walkable: Set<number>; blocked: Set<number>; holes: Set<number>; losBlocked: Set<number> }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
@@ -120,10 +124,12 @@ function ReplayCanvas({ step, playerId, playerCell, monsters, initialActors, act
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = "#080b10"; ctx.fillRect(0, 0, width, height);
     for (const id of cells) {
-      const p = point(id); const walk = walkable.has(id); const isBlocked = blocked.has(id); const isHole = holes.has(id);
+      const p = point(id); const walk = walkable.has(id); const isHole = holes.has(id); const blocksLos = losBlocked.has(id);
       ctx.beginPath(); ctx.moveTo(p.x, p.y - 6); ctx.lineTo(p.x + 12, p.y); ctx.lineTo(p.x, p.y + 6); ctx.lineTo(p.x - 12, p.y); ctx.closePath();
-      ctx.fillStyle = isHole ? "rgba(0,0,0,0)" : isBlocked ? "rgba(160,120,90,.22)" : walk ? "rgba(74,163,255,.13)" : "rgba(80,95,115,.06)";
-      ctx.strokeStyle = isHole ? "rgba(120,150,190,.05)" : isBlocked ? "rgba(210,160,110,.5)" : walk ? "rgba(74,163,255,.35)" : "rgba(120,150,190,.12)"; ctx.lineWidth = 1; ctx.fill(); ctx.stroke();
+      // Same precedence as AstraBot GridView: mov -> light, non-LOS -> dark,
+      // otherwise empty/black.  These are data cells, not screenshot pixels.
+      ctx.fillStyle = isHole ? "rgba(0,0,0,0)" : walk ? "rgba(128,168,205,.24)" : blocksLos ? "rgba(78,79,86,.84)" : "rgba(11,14,19,.9)";
+      ctx.strokeStyle = isHole ? "rgba(120,150,190,.05)" : walk ? "rgba(177,210,238,.36)" : blocksLos ? "rgba(158,161,168,.33)" : "rgba(73,82,96,.28)"; ctx.lineWidth = 1; ctx.fill(); ctx.stroke();
     }
     const token = (cell: number, label: string, color: string) => { const p = point(cell); ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = "#fff"; ctx.stroke(); ctx.fillStyle = "#fff"; ctx.font = "bold 8px monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(label, p.x, p.y); };
     const startMark = (cell: number, color: string) => { const p = point(cell); ctx.beginPath(); ctx.moveTo(p.x, p.y - 8); ctx.lineTo(p.x + 8, p.y); ctx.lineTo(p.x, p.y + 8); ctx.lineTo(p.x - 8, p.y); ctx.closePath(); ctx.fillStyle = color; ctx.globalAlpha = .25; ctx.fill(); ctx.globalAlpha = 1; ctx.strokeStyle = color; ctx.stroke(); };
@@ -139,6 +145,6 @@ function ReplayCanvas({ step, playerId, playerCell, monsters, initialActors, act
         token(cell, actor === playerId ? "P" : `M${Math.abs(actor)}`, actor === playerId ? "#4aa3ff" : "#f2564a");
       }
     }
-  }, [actors, blocked, cells, deadActors, holes, initialActors, monsters, playerCell, playerId, step, walkable]);
+  }, [actors, blocked, cells, deadActors, holes, initialActors, losBlocked, monsters, playerCell, playerId, step, walkable]);
   return <canvas ref={ref} className="fight-replay-canvas" aria-label="Dofus fight replay map" />;
 }

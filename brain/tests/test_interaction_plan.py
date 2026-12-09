@@ -1,4 +1,4 @@
-from dofus_brain.world.interaction import plan_interactive
+from dofus_brain.world.interaction import plan_interactive, transition_approach_path
 from dofus_brain.world.state import Interactive, WorldState
 
 
@@ -22,3 +22,11 @@ def test_interactive_plan_moves_then_uses_live_skill_instance() -> None:
 def test_interactive_plan_refuses_world_transition_cell() -> None:
     plan = plan_interactive(_state(), 50, exit_cells=[2])
     assert plan == {"ready": False, "reason": "interactive cell is a world-map transition; route it instead"}
+
+
+def test_transition_recovery_walks_around_blocked_cells_to_the_open_side() -> None:
+    corridor = [284, 298, 313, 327, 314, 300, 287, 273, 259, 245, 232]
+    state = WorldState.from_scan({"map_id": 10, "character": {"cell": 284},
+                                  "terrain": {"map_id": 10, "walkable_cells": corridor}})
+    assert transition_approach_path(state, 176, {176}) == corridor[1:]
+    assert transition_approach_path(state, 176, {176, 327}) == []

@@ -18,8 +18,9 @@ def make_llm(cfg: dict[str, Any], backend: str | None = None, model: str | None 
 
         o = cfg.get("ollama", {})
         return OllamaClient(model=model or cfg.get("model", "qwen3.5:4b"), url=o.get("url", "http://127.0.0.1:11434"),
-                            keep_alive=o.get("keep_alive", "10m"), num_ctx=o.get("num_ctx", 4096),
-                            think=o.get("think", False), **common)
+                            keep_alive=o.get("keep_alive", "30s"), num_ctx=o.get("num_ctx", 2048),
+                            think=o.get("think", False), dialogue_trace_path=o.get("dialogue_trace_path"),
+                            dialogue_trace_npc=o.get("dialogue_trace_npc"), **common)
     if b == "mlx":
         from .mlx import MLXClient
 

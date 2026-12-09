@@ -103,7 +103,11 @@ def test_chooser_llm_fallback():
 def test_dialog_skill_on_fixture(meta, load_fixture):
     p = Perceiver(meta["grid"], meta["regions"], TemplateOCR.from_font())
     st = p.perceive(load_fixture("dialog.png")).state
-    assert st.screen == "dialog" and len(st.dialog.options) == 3
+    assert st.screen == "dialog" and st.dialog is not None
+    # Legacy fixed rectangles must never provide clickable reply positions;
+    # the native path uses the operator's saved OCR area instead.
+    assert st.dialog.options == [] and st.dialog.option_points == {}
+    st.dialog = dialog("Je cherche du travail.", "Où est la banque ?", "Au revoir.")
     st.quest = Quest("Travail", None, "Chercher du travail")
     sk = DialogSkill(CFG)
     ctx = PlanContext(None, "auto", Grid.from_config(meta["grid"]), {})

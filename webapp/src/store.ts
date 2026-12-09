@@ -1,4 +1,4 @@
-import type { AgentGoalStatus, AgentStatus, DofusStatus, GameState, LogEntry, NpcsList, NetworkScanStatus, OverlayStatus, PlannerStatus, ServerMessage, ServerPayloads, SlotReport } from "./protocol";
+import type { AgentGoalStatus, AgentStatus, DofusStatus, GameState, LogEntry, NpcsList, NetworkScanStatus, OverlayStatus, PlannerStatus, QuestProgressStatus, ServerMessage, ServerPayloads, SlotReport } from "./protocol";
 import type { LinkState } from "./link";
 
 export const MAX_LOGS = 1500;
@@ -22,8 +22,10 @@ export interface AppState {
   dofus: DofusStatus;
   transport: ServerPayloads["transport.status"];
   accounts: ServerPayloads["accounts.status"];
-  calibration: { state: string; message: string; samples: number; cell?: number; screen?: [number, number]; relative?: [number, number] } | null;
+  calibration: ServerPayloads["calibration.status"] | null;
   agentGoal: AgentGoalStatus;
+  questProgress: QuestProgressStatus;
+  dialogOcr: ServerPayloads["dialog.ocr.status"];
 }
 
 export type AppAction =
@@ -36,7 +38,7 @@ export type AppAction =
 
 export function initialState(link: LinkState): AppState {
   return { link, hello: null, status: null, statusAt: null, game: null, overlay: null, logs: [], preview: null, slot: null, toasts: [], npcs: null, planner: null,
-    network: { state: "idle", result: null, error: null }, dofus: { state: "idle", app: "Dofus", error: null }, transport: { state: "offline", session_id: null, error: null, uid: 1, sent: 0 }, accounts: { active_account_id: 0, mode: "independent", model_runtime: "shared", accounts: [] }, calibration: null, agentGoal: { active: false, run: null } };
+    network: { state: "idle", result: null, error: null }, dofus: { state: "idle", app: "Dofus", error: null }, transport: { state: "offline", session_id: null, error: null, uid: 1, sent: 0 }, accounts: { active_account_id: 0, mode: "independent", model_runtime: "shared", accounts: [] }, calibration: null, agentGoal: { active: false, run: null }, questProgress: { source: "dofus-protocol + installed-assets", current_action_id: null, quests: [], actions: [], reason: "waiting for live quest data" }, dialogOcr: { state: "idle", expected: null, lines: [], match: null, error: null } };
 }
 
 let toastSeq = 0;
@@ -47,7 +49,7 @@ export function reducer(s: AppState, a: AppAction): AppState {
       // Switching source (mock <-> real) invalidates everything the old source told us.
       const switched = a.s.mock !== s.link.mock;
       return switched ? { ...s, link: a.s, hello: null, status: null, game: null, overlay: null, preview: null, logs: [], npcs: null, planner: null,
-        network: { state: "idle", result: null, error: null }, dofus: { state: "idle", app: "Dofus", error: null }, transport: { state: "offline", session_id: null, error: null, uid: 1, sent: 0 }, accounts: { active_account_id: 0, mode: "independent", model_runtime: "shared", accounts: [] }, calibration: null, agentGoal: { active: false, run: null } } : { ...s, link: a.s };
+        network: { state: "idle", result: null, error: null }, dofus: { state: "idle", app: "Dofus", error: null }, transport: { state: "offline", session_id: null, error: null, uid: 1, sent: 0 }, accounts: { active_account_id: 0, mode: "independent", model_runtime: "shared", accounts: [] }, calibration: null, agentGoal: { active: false, run: null }, questProgress: { source: "dofus-protocol + installed-assets", current_action_id: null, quests: [], actions: [], reason: "waiting for live quest data" }, dialogOcr: { state: "idle", expected: null, lines: [], match: null, error: null } } : { ...s, link: a.s };
     }
     case "slot": return { ...s, slot: a.r };
     case "toast": {
@@ -75,12 +77,24 @@ export function applyMessage(s: AppState, m: ServerMessage): AppState {
       return { ...s, preview: { src: `data:image/jpeg;base64,${m.payload.jpeg_b64}`, width: m.payload.width, height: m.payload.height, at: Date.now() } };
     case "npcs.list": return { ...s, npcs: m.payload };
     case "planner.status": return { ...s, planner: m.payload };
-    case "network.scan.status": return { ...s, network: m.payload };
+    case "network.scan.status": {
+      const { result } = m.payload;
+      const snapshot = result && Object.keys(result).length ? {
+        ...result,
+        groups: result.groups ?? [],
+        players: result.players ?? [],
+        fight_monsters: result.fight_monsters ?? [],
+      } : null;
+      return { ...s, network: { ...m.payload, result: snapshot },
+        questProgress: m.payload.quest_progress ?? s.questProgress };
+    }
     case "dofus.status": return { ...s, dofus: m.payload };
     case "transport.status": return { ...s, transport: m.payload };
     case "accounts.status": return { ...s, accounts: m.payload };
     case "calibration.status": return { ...s, calibration: m.payload };
     case "agent.goal.status": return { ...s, agentGoal: m.payload };
+    case "quest.progress.status": return { ...s, questProgress: m.payload };
+    case "dialog.ocr.status": return { ...s, dialogOcr: m.payload };
     case "ack": return s; // handled by Link (promise) + toasts in App
   }
 }

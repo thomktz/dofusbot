@@ -25,7 +25,8 @@ from ..game.state import Fighter
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 SHAPES = ("single", "cross", "line", "circle", "cone", "perpendicular")
 EFFECT_KINDS = ("damage", "push", "pull", "ap_remove", "mp_remove", "range_buff", "min_range_buff", "retreat",
-                "teleport", "heal")
+                "teleport", "heal", "survival_beacon")
+SURVIVAL_BEACON_MONSTER_ID = 8348
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,13 @@ class SpellModel:
     # "situational": only worth it when it hits 2+ enemies or pushes a close enemy away
     # (keep distance); otherwise the solver prefers the plain ranged spells
     use: str = "any"
+    spell_id: int | None = None
+    initial_cooldown: int = 0
+    unmodelled_effects: tuple[int, ...] = ()
+
+    @property
+    def tracking_key(self) -> str:
+        return f"spell:{self.spell_id}" if self.spell_id is not None else self.name
 
     @classmethod
     def from_json(cls, d: dict) -> "SpellModel":
@@ -137,6 +145,10 @@ class SpellModel:
     @property
     def offensive(self) -> bool:
         return any(e.kind in ("damage", "push", "pull", "ap_remove", "mp_remove") for e in self.effects)
+
+    @property
+    def survival_beacon(self) -> bool:
+        return any(e.kind == "survival_beacon" for e in self.effects)
 
 
 # ------------------------------------------------------------------ geometry
@@ -197,13 +209,13 @@ def is_diagonal(grid: Grid, src: int, dst: int) -> bool:
 
 
 def can_target(grid: Grid, sp: SpellModel, src: int, dst: int, blockers: set[int], occupied: set[int],
-               range_bonus: int = 0, min_range_bonus: int = 0) -> bool:
+               range_bonus: int = 0, min_range_bonus: int = 0, stat_range: int = 0) -> bool:
     """`range_bonus` / `min_range_bonus` come from self buffs (Tirs Éloignés raises both, on
     every offensive spell, whether or not the spell's range is boostable by the PO stat)."""
     t = sp.targeting
     d = grid.distance(src, dst)
     lo = t.min_range + (min_range_bonus if sp.offensive else 0)
-    hi = t.max_range + (range_bonus if sp.offensive else 0)
+    hi = t.max_range + (range_bonus if sp.offensive else 0) + (stat_range if t.boostable else 0)
     if not (lo <= d <= max(hi, lo)):
         return False
     if t.line and t.diagonal:
@@ -245,6 +257,8 @@ def push_result(grid: Grid, caster: int, target: int, cells: int, walls: set[int
 @dataclass
 class CastValue:
     damage: dict[str, float] = field(default_factory=dict)     # fighter id -> expected damage
+    direct_damage: dict[str, float] = field(default_factory=dict)
+    collision_damage: dict[str, float] = field(default_factory=dict)
     pushed_to: dict[str, int] = field(default_factory=dict)
     ap_removed: dict[str, int] = field(default_factory=dict)
     mp_removed: dict[str, int] = field(default_factory=dict)
@@ -266,6 +280,9 @@ def evaluate_cast(grid: Grid, sp: SpellModel, caster: Fighter, target: int, figh
         return out
     hit = set(zone_cells(grid, caster.cell, target, sp.zone))
     walls = set(blocked) | {f.cell for f in fighters if f.cell is not None}
+    stats = caster.characteristics or {}
+    element_stats = {"neutral": "strength", "earth": "strength", "fire": "intelligence",
+                     "water": "chance", "air": "agility"}
     for e in sp.effects:
         if e.kind == "retreat":  # the caster moves away from the target (Flèche Vagabonde)
             du, dv = direction(grid, target, caster.cell)
@@ -282,26 +299,48 @@ def evaluate_cast(grid: Grid, sp: SpellModel, caster: Fighter, target: int, figh
             continue
         res = resist(f) if (resist and f.team == "enemy") else {}
         dmg = 0.0
+        collision = 0.0
         for e in sp.effects:
             if e.kind == "damage":
                 r = res.get(e.element or "neutral")
                 if r is None and f.team == "enemy" and resist is not None:
                     out.unknown_resist = True
-                dmg += e.expected(sp.crit) * (1 - max(-100.0, min(100.0, float(r or 0))) / 100)
+                element = e.element or "neutral"
+                scaling = (100 + float(stats.get(element_stats.get(element, ""), 0))
+                           + float(stats.get("power", 0)) + float(stats.get("spell_damage_percent", 0))) / 100
+                flat = float(stats.get("damage", 0)) + float(stats.get(f"{element}_damage", 0))
+                normal = max(0.0, e.avg * scaling + flat)
+                crit_chance = min(1.0, max(0.0, sp.crit + float(stats.get("critical_hit", 0)) / 100))
+                if e.crit_min is not None and e.crit_max is not None:
+                    critical = max(0.0, (e.crit_min + e.crit_max) / 2 * scaling + flat
+                                   + float(stats.get("critical_damage", 0)))
+                    normal = (1 - crit_chance) * normal + crit_chance * critical
+                multipliers = ("damage_multiplier", "spell_multiplier",
+                               "melee_multiplier" if grid.distance(caster.cell, f.cell) <= 1 else "distance_multiplier")
+                for multiplier in multipliers:
+                    value = float(stats.get(multiplier, 100))
+                    normal *= (value if value > 0 else 100) / 100
+                dmg += normal * (1 - max(-100.0, min(100.0, float(r or 0))) / 100)
+        direct = dmg
         for e in sp.effects:
             if e.kind == "push" and f.cell == target and not f.is_self:
                 final, remaining = push_result(grid, caster.cell, target, e.value, walls - {target})
                 out.pushed_to[f.id] = final
-                dmg += collision_damage(remaining, level)
+                collision += collision_damage(remaining, level)
             elif e.kind == "ap_remove" and f.team == "enemy":
                 out.ap_removed[f.id] = out.ap_removed.get(f.id, 0) + e.value
             elif e.kind == "mp_remove" and f.team == "enemy":
                 out.mp_removed[f.id] = out.mp_removed.get(f.id, 0) + e.value
         if f.team == "enemy":
+            dmg = direct + collision
             if dmg:
                 out.damage[f.id] = out.damage.get(f.id, 0.0) + dmg
+            if direct:
+                out.direct_damage[f.id] = direct
+            if collision:
+                out.collision_damage[f.id] = collision
         else:
-            out.friendly += dmg
+            out.friendly += direct + collision
     return out
 
 

@@ -33,5 +33,14 @@ def config_dir(tmp_path) -> Path:
     d = tmp_path / "config"
     # ``ankama_auth.json`` is a local, potentially root-owned credential
     # cache created by the launch flow. Tests must never copy or depend on it.
-    shutil.copytree(BRAIN / "config", d, ignore=shutil.ignore_patterns("slot.json", "glyphs", "ankama_auth.json"))
+    # Account profiles can likewise contain root-owned encrypted credentials.
+    # A test configuration must be isolated from all real-account state.
+    source = BRAIN / "config"
+    if source.is_dir():
+        shutil.copytree(source, d, ignore=shutil.ignore_patterns(
+            "slot.json", "glyphs", "ankama_auth.json", "accounts", "accounts.json",
+            "agent-goals", "inventory-cleanup.json",
+        ))
+    else:
+        d.mkdir()
     return d

@@ -32,7 +32,7 @@ def test_identified_account_gets_a_distinct_reserved_transport():
 
 
 def test_bridge_stream_decoder_matches_the_passive_pcap_decoder():
-    capture = Path("/Users/thomaskientz/dofus-agent/captures/network/session-20261116-231804.pcap")
+    capture = Path(__file__).resolve().parents[2] / "captures/network/session-20261116-231804.pcap"
     if not capture.exists():
         return
     server, client, packets = _pcap_streams(capture)

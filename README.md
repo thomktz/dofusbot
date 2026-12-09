@@ -1,6 +1,9 @@
 # dofus-agent
 
-A local Dofus assistant for macOS. It's a dashboard with a fixed slot for the real Dofus window, a Python brain that watches the screen (OCR + a local vision LLM), and a control layer that sends humanlike input behind a kill switch. Everything runs on the Mac. Nothing leaves localhost.
+A Dofus assistant for macOS: a local dashboard, passive game-state listener,
+OCR and a control layer that sends UI input behind a kill switch. The dashboard
+and a locally configured model run on the Mac; game login and traffic use Ankama's servers,
+and on-demand walkthroughs can be fetched from their external websites.
 
 ```
 webapp/  (Vite + React)  ⇄  WebSocket ws://127.0.0.1:8765/ws  ⇄  brain/ (dofus_brain)  →  control/ (dofus_control, macOS)
@@ -25,52 +28,66 @@ ollama serve &
 ollama pull qwen3.5:4b
 ```
 
-Give the terminal **Accessibility** and **Screen Recording** permissions (`python -m dofus_control perms`).
+Give the terminal **Accessibility** permission (`python -m dofus_control perms`).
+Screen Recording is optional: it is used only for frame preview, OCR, or visual
+recovery—not for passive protocol listening or normal UI clicks.
 
-## Windows 11 ARM VM (VMware Fusion)
+## Native macOS workflow
 
-Use this when running Dofus inside a Windows 11 ARM VM on an Apple-silicon
-Mac.  Install **VMware Tools** first, restart the VM, and verify that Edge can
-reach the internet.  The local vision model stays on the Mac; do not install
-Ollama in the 8 GB VM.
+This is the supported runtime. Start Dofus normally with the official Ankama
+Launcher, then start the local dashboard:
 
-### Type only these two commands before cloning
+1. Open Dofus and enter the character normally.
+2. Run `./run.sh` and open the dashboard.
+3. Press **Start listening** in the World panel. macOS asks for an
+   administrator password only for the isolated `tcpdump` capture process;
+   the dashboard and Dofus remain your normal desktop user.
+4. The live listener supplies the current map, actors, monster packs,
+   clickables, fights, inventory and quests from observed traffic. Installed
+   game assets enrich that state with names, terrain and icons.
+5. Save the current Dofus window size in Settings and perform the three player
+   movement calibration samples before using UI controls.
 
-Open **PowerShell** in Windows and type these two commands, one at a time:
+Native actions are deliberately UI-based: they focus the real Dofus window and
+make a calibrated click or key press. They never inject into, modify, or proxy
+the Dofus process. A saved capture is read-only; a UI action requires the live
+listener to be running.
 
-```powershell
-winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements
-& 'C:\Program Files\Git\cmd\git.exe' clone https://github.com/thomktz/dofusbot.git C:\dofusbot
-```
+## Map and quest preparation
 
-Then open `C:\dofusbot` in File Explorer and double-click
-`START-SETUP.cmd`.  That repository
-script installs Python and Node, creates `.venv`, installs the Python and web
-dependencies, and offers to start the verified mock dashboard at
-http://localhost:5173.  No more commands need to be typed by hand.
+The **Map** tab combines the current map with an exploration atlas. It records
+resource nodes, workshop skills and monster packs as the listener observes
+maps, in `brain/data/map-observations.sqlite3`. Search by region, resource or
+monster; selecting a map shows its recorded sightings. The atlas displays a
+route when the current goal or navigation action has a destination.
 
-The bootstrap deliberately does not start a game client.  The Windows
-live-protocol launcher is configured after the Ankama Launcher and its Dofus
-executable are installed in the VM.
+**Scan region** indexes installed map assets in batches. Asset matches are
+marked as possible resources, and recorded sightings show when they were last
+seen: neither proves that a node or monster pack is available now. Map IDs
+and world-map IDs distinguish maps that share coordinates. A route uses the
+installed world graph; some transition conditions cannot yet be verified.
+The live map shows game item icons when available and dims depleted resources.
+Older resource locations without an explicit on-map flag are labelled as
+unverified; the planner prefers confirmed historical sightings.
 
-### Test whether Dofus itself runs in the VM
+The Agent view shows grouped recipe ingredients and known workshops for active
+quest steps. Missing materials can be delegated to a gathering or hunting
+subgoal, after which the runner returns to the quest. Installed quest and
+recipe data, walkthroughs and live inventory inform the plan; an unobserved
+future objective is not an instruction to click. These workflows still need
+live verification across different maps, recipes and characters.
 
-After the Ankama Launcher reports Dofus as installed, open PowerShell in the
-cloned repository and run:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\test-dofus.ps1
-```
-
-This is a plain process-launch test only: it does not start the dashboard,
-Frida, a proxy, or any bot code.  The game may show a normal launcher/login
-connection error when opened this way; the pass condition is that the Dofus
-window itself appears and does not immediately crash.
+The crafting plan also includes AstraBot's small static workshop map list,
+labelled **Astra static reference**. A reference is not a live station: the
+runner can route to one in the current subarea only if the world graph has an
+executable route, then checks the current map for the matching enabled skill.
+The native workflow continues to interact through game-window clicks and OCR;
+protocol observations supply state and acknowledgements.
 
 ## Run
 
 ```bash
-./run.sh                    # backend (real control, target "Dofus", observe mode) + webapp
+./run.sh                    # native Mac backend (official Launcher + passive listener + UI control)
 ./run.sh --mock             # no game: fixture screenshots + mock LLM
 ./run.sh --app TextEdit     # try the real pipeline on any window
 BRAIN_PORT=8770 ./run.sh    # if 8765 is taken; the page URL then carries ?ws=...
@@ -91,3 +108,16 @@ Open http://localhost:5173. Ctrl+C stops both processes.
 (cd webapp && npm test)
 python control/scripts/smoke_macos.py      # live, on a new TextEdit document
 ```
+# Restarting a running session
+
+With the app already running under `sudo ./run.sh`, run
+`.venv/bin/python restart-app.py cra1` (or omit `cra1` to use the selected
+profile). The command pauses an active goal, closes that managed game,
+requests a backend restart from the existing supervisor, relaunches the
+profile, and waits for a live character and map. It checks the frontend is
+responding; Vite remains running and applies frontend edits through hot reload.
+The goal stays paused. Other running profiles must be closed first.
+
+### Optional local data
+
+World routing needs a locally installed world graph. Set `DOFUS_WORLD_GRAPH` to its path. The RL combat worker needs a local `fight-rl/live` installation with its model and data.

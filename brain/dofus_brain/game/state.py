@@ -66,6 +66,7 @@ class Fighter:
     hp_max: int | None = None
     pa: int | None = None
     pm: int | None = None
+    characteristics: dict[str, float] = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -82,7 +83,12 @@ class FightState:
     timer_s: float | None = None
     fighters: list[Fighter] = field(default_factory=list)
     blocked_cells: list[int] = field(default_factory=list)
+    # Movement and sight are distinct map attributes. None keeps backwards
+    # compatibility for older captures that only exposed movement blockers.
+    los_blocked_cells: list[int] | None = None
     reachable_cells: list[int] = field(default_factory=list)
+    # None means terrain was not supplied; an empty list means no valid targets.
+    targetable_cells: list[int] | None = None
     # the main button's label (perception.fight_button.FightButton), in-process only, not in JSON
     button: object | None = field(default=None, compare=False, repr=False)
     # last combat-log lines from the chat (real client, our turn only), in-process only
@@ -100,14 +106,15 @@ class FightState:
     def to_json(self) -> dict:
         return {"phase": self.phase, "turn": self.turn, "timer_s": self.timer_s,
                 "fighters": [f.to_json() for f in self.fighters],
-                "blocked_cells": list(self.blocked_cells), "reachable_cells": list(self.reachable_cells)}
+                "blocked_cells": list(self.blocked_cells), "reachable_cells": list(self.reachable_cells),
+                "targetable_cells": self.targetable_cells}
 
     @classmethod
     def from_json(cls, d: dict) -> "FightState":
         return cls(phase=d.get("phase", "placement"), turn=d.get("turn", 0), timer_s=d.get("timer_s"),
                    fighters=[Fighter.from_json(f) for f in d.get("fighters", [])],
                    blocked_cells=list(d.get("blocked_cells", [])),
-                   reachable_cells=list(d.get("reachable_cells", [])))
+                   reachable_cells=list(d.get("reachable_cells", [])), targetable_cells=d.get("targetable_cells"))
 
 
 @dataclass

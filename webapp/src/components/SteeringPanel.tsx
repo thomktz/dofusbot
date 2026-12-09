@@ -27,7 +27,7 @@ export function SteeringPanel({ s, connected, onGoal, onPause, onResume, onMode,
   const canResume = state === "paused" || state === "stopped" || state === "error" || state === "idle";
   const stepEnabled = s?.mode === "assist" && state === "running" && !!s?.proposed;
   return (
-    <Panel title="Steering" testId="steering-panel" right={<span className="tag dim">Esc = kill</span>}>
+    <Panel title="Steering" testId="steering-panel" right={<span className="tag dim">F8 = stop</span>}>
       <form
         className="goal-form"
         onSubmit={async (e) => {
@@ -83,7 +83,7 @@ export function SteeringPanel({ s, connected, onGoal, onPause, onResume, onMode,
         <button className="btn step" data-testid="btn-step" disabled={!connected || !stepEnabled} onClick={onStep}>Step ⏎</button>
       </div>
 
-      <button className="kill" data-testid="btn-kill" onClick={onKill} title="steer.kill — stops all input immediately (Esc)">
+      <button className="kill" data-testid="btn-kill" onClick={onKill} title="steer.kill — stops all input immediately (F8)">
         KILL
         <small>stop all input · Esc</small>
       </button>

@@ -171,16 +171,22 @@ class Grid:
         return True
 
     # --- movement
-    def reachable(self, start: int, pm: int, blocked: Iterable[int] = (), occupied: Iterable[int] = ()) -> dict[int, int]:
+    def reachable(self, start: int, pm: int, blocked: Iterable[int] = (), occupied: Iterable[int] = (),
+                  tacklers: Iterable[int] = ()) -> dict[int, int]:
         """BFS: cell -> path length for every cell reachable with <= pm steps
         (start included with 0). Blocked and occupied cells are impassable."""
         walls = set(blocked) | set(occupied)
+        enemy_cells = set(tacklers)
         walls.discard(start)
         dist = {start: 0}
         q = deque([start])
         while q:
             c = q.popleft()
-            if dist[c] >= pm:
+            # Astra's conservative no-tackle search: a path may end next to
+            # an enemy, but does not walk out of contact while tackle/dodge
+            # costs are unknown. Teleports and push spells are handled by
+            # their own spell effects, not this walking search.
+            if dist[c] >= pm or enemy_cells.intersection(self.neighbours(c)):
                 continue
             for n in self.neighbours(c):
                 if n in walls or n in dist:

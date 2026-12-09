@@ -3,8 +3,24 @@ import pytest
 
 from dofus_brain.ocr import MockOCR, OcrLine, TemplateOCR, crop, make_ocr, upscale
 from dofus_brain.perception import (DialogReader, FightReader, HudReader, Perceiver, Regions, ScreenClassifier,
-                                    parse_coords, parse_fraction, parse_int, parse_options)
+                                    locate_reply_text, parse_coords, parse_fraction, parse_int, parse_options)
 from dofus_brain.game.grid import Grid
+
+
+def test_tesseract_tsv_literal_quote_does_not_consume_following_reply(monkeypatch):
+    import shutil
+    import subprocess
+    from dofus_brain.ocr.backends import TesseractCliOCR
+
+    raw = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+           '5\t1\t1\t1\t1\t1\t4\t8\t10\t15\t80\t"\n'
+           "5\t1\t1\t1\t1\t2\t150\t8\t50\t15\t90\tEscorter\n"
+           "5\t1\t1\t1\t2\t1\t150\t28\t90\t15\t90\tMaintenant\n")
+    monkeypatch.setattr(shutil, "which", lambda _: "tesseract")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess("tesseract", 0, raw.encode()))
+    lines = TesseractCliOCR().recognize(np.zeros((64, 256, 3), dtype=np.uint8))
+    assert [(line.text, line.box) for line in lines] == [
+        ('"', (4, 8, 14, 23)), ("Escorter", (150, 8, 200, 23)), ("Maintenant", (150, 28, 240, 43))]
 
 
 @pytest.fixture(scope="module")
@@ -119,9 +135,112 @@ def test_dialog_reader(meta, load_fixture, tocr):
     truth = meta["dialog"]
     assert d.npc == truth["npc"]
     assert d.text == truth["text"]
-    assert [o.index for o in d.options] == [1, 2, 3]
-    assert [o.text.lower() for o in d.options] == [t.lower() for t in truth["options"]]
-    assert set(d.option_points) == {1, 2, 3}
+    # Fixed dialogue-option crops are intentionally disabled. Native reply
+    # localisation may only inspect the operator's saved two-click area.
+    assert d.options == []
+    assert d.option_points == {}
+
+
+def test_reply_localiser_clicks_the_visible_matched_line(meta, load_fixture):
+    regions = Regions(meta["regions"])
+    img = load_fixture("dialog.png")
+    # The recognition result is deliberately not numbered: packet reply IDs
+    # and painted option text are separate things.
+    hit = locate_reply_text(MockOCR([OcrLine("Je veux continuer", (24, 56, 380, 90), .93)]),
+                            regions, img, 1.0, "Je veux continuer", reply_area=(0, 0, 1, 1))
+    assert hit is not None
+    x, y, text, score = hit
+    assert text == "Je veux continuer" and score > .9
+    assert x == pytest.approx((24 + 380) / 4)
+    assert y == pytest.approx((56 + 90) / 4)
+
+
+def test_reply_localiser_requires_a_configured_area(meta):
+    """No legacy dialogue crop may be used without two-click calibration."""
+    regions = Regions(meta["regions"])
+    img = np.zeros((1_000, 1_500, 3), dtype=np.uint8)
+
+    def responder(crop):
+        # The dynamic search candidate is enlarged 2x; the legacy fixed
+        # crops deliberately have no matching text.
+        if crop.shape[0] > 500 and crop.shape[1] > 1_000:
+            return [OcrLine("Se présenter.", (300, 240, 540, 280), .95)]
+        return []
+
+    assert locate_reply_text(MockOCR(responder), regions, img, 1.0, "Se présenter.") is None
+
+
+def test_reply_localiser_rejects_another_option_even_when_requested_text_is_missing():
+    img = np.zeros((500, 1000, 3), dtype=np.uint8)
+    expected = "Partir massacrer des pichons allègrement."
+    refusal = OcrLine("Refuser et s'en aller.", (100, 430, 250, 450), .95)
+    prose = OcrLine("Charge-toi d'occire différents pichons et reviens me voir", (105, 320, 620, 340), 1)
+    options = dict(reply_area=(0, 0, 1, 1), enlargement=1, competing=(refusal.text,))
+    assert locate_reply_text(MockOCR([prose, refusal]), None, img, 1.0, expected, **options) is None
+    accept = OcrLine("Partir massacrer des pichons alègrement.", (100, 390, 310, 410), .91)
+    hit = locate_reply_text(MockOCR([accept, refusal]), None, img, 1.0, expected, **options)
+    assert hit[:2] == (205, 400)
+
+
+def test_reply_localiser_checks_saved_polygon(meta):
+    regions = Regions(meta["regions"])
+    img = np.zeros((1000, 1000, 3), dtype=np.uint8)
+    ocr = MockOCR([OcrLine("Montrer les produits que vous avez confectionnés.", (200, 200, 600, 240), .95)])
+    hit = locate_reply_text(ocr, regions, img, 1.0, "Montrer les produits que vous avez confectionnés.",
+                            reply_area=[(.1, .1), (.9, .1), (.9, .9), (.1, .9)])
+    assert hit is not None
+    assert hit[:2] == pytest.approx((300, 210))
+
+
+def test_reply_localiser_combines_wrapped_reply_and_ignores_short_fragment(meta):
+    regions = Regions(meta["regions"])
+    img = np.zeros((500, 1000, 3), dtype=np.uint8)
+    expected = "Prendre le couteau de chasse et se mettre au travail."
+    lines = [OcrLine("Prendre le coutequ de chasse et se mettre au", (100, 200, 500, 220), .8),
+             OcrLine("travail,", (100, 225, 170, 245), .9)]
+    hit = locate_reply_text(MockOCR(lines), regions, img, 1.0, expected,
+                            reply_area=(0, 0, 1, 1), enlargement=1, high_contrast=True)
+    assert hit is not None and "travail" in hit[2]
+    assert hit[:2] == pytest.approx((300, 222.5))
+    assert locate_reply_text(MockOCR(lines[1:]), regions, img, 1.0, expected,
+                             reply_area=(0, 0, 1, 1), enlargement=1) is None
+
+
+def test_reply_localiser_does_not_merge_a_reply_with_tall_background_noise(meta):
+    regions = Regions(meta["regions"])
+    img = np.zeros((900, 2000, 3), dtype=np.uint8)
+    lines = [OcrLine("Bemander ee qu'il compte faire.", (1258, 538, 1596, 558), .6),
+             OcrLine("ey", (1352, 616, 1382, 696), .8)]
+    hit = locate_reply_text(MockOCR(lines), regions, img, 2, "Demander ce qu'il compte faire.",
+                            reply_area=[[0, 0], [1, 0], [1, 1], [0, 1]], enlargement=1, high_contrast=True)
+    assert hit is not None
+    assert hit[:2] == pytest.approx((713.5, 274.0))
+
+
+def test_reply_localiser_uses_whole_configured_area_but_prefers_reply_below_prose(meta):
+    """A user-selected dialogue area can include prose and the reply tray.
+
+    If the same text appears in both, the visible reply button is the lower
+    line; no legacy fixed crop may override the configured area.
+    """
+    regions = Regions(meta["regions"])
+    img = np.zeros((1_000, 1_500, 3), dtype=np.uint8)
+
+    def responder(_crop):
+        return [
+            OcrLine("Se présenter.", (100, 120, 360, 160), .96),
+            OcrLine("Se présenter.", (100, 760, 360, 800), .95),
+        ]
+
+    hit = locate_reply_text(MockOCR(responder), regions, img, 1.0, "Se présenter.",
+                            reply_area=(.20, .20, .60, .60))
+    assert hit is not None
+    x, y, text, _score = hit
+    assert text == "Se présenter."
+    # The calibrated area starts at (300, 200); recognizer coordinates were
+    # emitted from its 2x image, so the lower line is at y=200+390.
+    assert x == pytest.approx(300 + 115)
+    assert y == pytest.approx(200 + 390)
 
 
 def test_perceiver_end_to_end(meta, load_fixture, tocr):
@@ -132,6 +251,6 @@ def test_perceiver_end_to_end(meta, load_fixture, tocr):
     assert f.screen == "fight" and f.fight is not None and f.fight.me().cell == 241
     assert f.map.coords == (4, -18)  # carried over from the previous state
     d = p.perceive(load_fixture("dialog.png")).state
-    assert d.dialog is not None and len(d.dialog.options) == 3
+    assert d.dialog is not None and d.dialog.options == []
     ld = p.perceive(load_fixture("loading.png"))
     assert ld.state.screen == "loading" and not ld.needs_vlm

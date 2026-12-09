@@ -48,5 +48,11 @@ class ClientLifecycleManager:
         record.state, record.error = "error", str(error)
         return record
 
+    def mark_stopped(self, profile_id: str) -> ClientLaunch:
+        """Forget a dead client so its profile can be launched again."""
+        record = self.get_or_create(profile_id)
+        record.state, record.pid, record.error = "idle", None, None
+        return record
+
     def status(self) -> list[dict[str, object]]:
         return [self._clients[key].public() for key in sorted(self._clients)]

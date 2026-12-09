@@ -127,7 +127,7 @@ def test_agent_context_endpoint_marks_capture_and_transport_state(server) -> Non
         "version": 1, "source": "dofus-protocol", "account_id": 0, "scan_state": "ready",
         "capture_path": "/tmp/evidence.pcap", "observed_at_ms": None, "context": {"map": {"map_id": 42}},
         "quest_plan": {"source": "dofus-protocol + installed-assets + on-demand-guide-index", "active_quest_plans": [], "inventory_items_observed": 0},
-        "action_status": {"idle": True, "pending": {}, "all": {"dialogue": {"state": "idle"}, "interactive": {"state": "idle"}, "navigation": {"state": "idle"}, "combat": {"state": "idle"}, "inventory": {"state": "idle"}, "attack": {"state": "idle"}, "talk": {"state": "idle"}, "interruption": {"state": "idle"}}, "fight_readiness": {"ready": False, "reason": "character health is not protocol-confirmed; refusing to start a fight"}},
+        "action_status": {"idle": True, "pending": {}, "all": {"dialogue": {"state": "idle"}, "interactive": {"state": "idle"}, "navigation": {"state": "idle"}, "combat": {"state": "idle"}, "inventory": {"state": "idle"}, "attack": {"state": "idle"}, "talk": {"state": "idle"}, "interruption": {"state": "idle"}, "recovery": {"state": "idle"}, "native_ui": {"state": "idle"}}, "fight_readiness": {"ready": False, "reason": "character health is not protocol-confirmed; refusing to start a fight"}},
         "transport": {"state": "offline", "session_id": None, "error": None, "uid": 1, "sent": 0},
     }
     assert routing["source"].endswith("world-graph.json")

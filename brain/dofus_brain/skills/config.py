@@ -10,6 +10,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+# Dofus QuickSlot bindings use twelve physical keys per row. The second row
+# repeats the first with Control held (verified in the installed input asset).
+EXTENDED_SPELL_KEYS = ["ansi-minus", "ansi-equals", *(f"ctrl+{key}" for key in "1234567890"),
+                       "ctrl+ansi-minus", "ctrl+ansi-equals"]
+
 PHASES_DEFAULTS: dict[str, Any] = {
     "keys": {
         "highlight_interactives": "y",   # Dofus: show interactive elements
@@ -18,6 +23,7 @@ PHASES_DEFAULTS: dict[str, Any] = {
         "end_turn": "f1",
         "dismiss": "escape",
         "spells": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+        "map_move": {"up": "o", "left": "k", "down": "l", "right": "m"},
     },
     "key_mode": "hold",                  # hold: overlay shows only while the key is held (Dofus)
     "scan_settle_ms": 250,               # wait after key down before capturing the overlay
@@ -113,6 +119,19 @@ def load_phases_config(directory: Path | None = None, override: dict | None = No
 
 def allowed_keys(cfg: dict) -> set[str]:
     k = cfg["keys"]
-    out = {str(v).lower() for n, v in k.items() if n != "spells"}
+    out = {str(v).lower() for n, v in k.items() if n not in {"spells", "map_move"}}
     out |= {str(s).lower() for s in k.get("spells", [])}
+    out |= {str(s).lower() for s in k.get("map_move", {}).values()}
     return out
+
+
+def native_spell_keys(cfg: dict) -> list[str]:
+    keys = list(cfg["keys"]["spells"])
+    if len(keys) >= 10:
+        keys.extend(EXTENDED_SPELL_KEYS[len(keys) - 10:])
+    return keys
+
+
+def spell_key_action(shortcut: str, reason: str) -> dict:
+    *modifiers, key = shortcut.split("+") if len(shortcut) > 1 else [shortcut]
+    return {"kind": "key", "key": key, "modifiers": modifiers, "reason": reason}

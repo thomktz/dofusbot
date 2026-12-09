@@ -145,12 +145,135 @@ def test_thomas_spells_load_into_the_model():
     assert [e.kind for e in recul.effects] == ["damage", "push"] and recul.crit == 0.1
     assert recul.effects[0].expected(0.1) == pytest.approx(0.9 * 16 + 0.1 * 19)
     assert glacee.targeting.needs_target and any(e.kind == "ap_remove" and e.value == 2 for e in glacee.effects)
-    assert barrage.targeting.line and barrage.zone.shape == "single" and barrage.targeting.max_range == 7
+    assert barrage.targeting.line and barrage.zone.shape == "perpendicular" and barrage.targeting.max_range == 7
     assert vag.targeting.line and vag.targeting.diagonal and vag.targeting.max_range == 6
     assert any(e.kind == "retreat" and e.value == 1 for e in vag.effects)   # "Recule": the caster steps back
     assert not any(e.kind == "push" for e in vag.effects)
     assert any(e.kind == "damage" and (e.min, e.max) == (16, 18) for e in vag.effects)
-    assert not tirs.offensive and tirs.range_buff == 6 and tirs.min_range_buff == 3 and tirs.cooldown == 2
+    assert not tirs.offensive and tirs.range_buff == 4 and tirs.min_range_buff == 3 and tirs.cooldown == 2
+
+
+def test_tirs_eloignes_uses_current_asset_modifiers_instead_of_old_config():
+    from dofus_brain.paths import config_dir
+    from dofus_brain.skills.fight import live_spell_models, models_for
+    cfg = load_phases_config()
+    _, models = models_for(cfg, "cra", config_dir())
+    spells = [{"spell_id": 32465, "name": "Tirs Éloignés", "available": True}]
+    bar = [{"bar": 1, "slot": 0, "kind": "spell", "spell_id": 32465, "name": "Tirs Éloignés",
+            "effects": [{"action_id": 280, "value": 3, "duration": 1, "target_mask": "C"},
+                        {"action_id": 281, "value": 4, "duration": 1, "target_mask": "C"},
+                        {"action_id": 281, "value": 4, "duration": 1, "target_mask": "C"}]}]
+    model = live_spell_models(models, spells, bar, cfg["keys"]["spells"])[0]
+    assert model.range_buff == 4 and model.min_range_buff == 3
+
+
+def test_first_turn_buff_cannot_make_a_distance_twelve_shot_legal():
+    from dofus_brain.game.grid import Grid
+    from dofus_brain.skills.spellmodel import SpellModel, can_target
+    spell = SpellModel.from_json({"name": "Flèche Glacée", "key": "1", "pa": 3,
+                                  "targeting": {"min_range": 1, "max_range": 6, "boostable": True, "los": False},
+                                  "effects": [{"kind": "damage", "min": 1, "max": 1}]})
+    grid = Grid()
+    assert grid.distance(401, 230) == 12
+    assert not can_target(grid, spell, 401, 230, set(), set(), range_bonus=4, min_range_bonus=3)
+
+
+def test_live_spell_bar_filters_unlearned_buff_and_uses_actual_shortcut():
+    from dofus_brain.paths import config_dir
+    from dofus_brain.skills.fight import live_spell_models, models_for
+
+    cfg = load_phases_config()
+    _, models = models_for(cfg, "cra", config_dir())
+    spells = [{"spell_id": 32426, "name": "Flèche de Recul", "available": True},
+              {"spell_id": 32435, "name": "Flèche Glacée", "available": True}]
+    bar = [{"bar": 1, "slot": 2, "kind": "spell", "spell_id": 32426, "name": "Flèche de Recul"},
+           {"bar": 1, "slot": 1, "kind": "spell", "spell_id": 32435, "name": "Flèche Glacée"}]
+    live = {model.name: model for model in live_spell_models(models, spells, bar, cfg["keys"]["spells"])}
+    assert set(live) == {"Flèche de Recul", "Flèche Glacée"}
+    assert live["Flèche de Recul"].key == cfg["keys"]["spells"][2]
+    assert live["Flèche Glacée"].key == cfg["keys"]["spells"][1]
+
+
+def test_live_spell_rank_overrides_other_characters_saved_range_and_damage():
+    from dofus_brain.paths import config_dir
+    from dofus_brain.skills.fight import live_spell_models, models_for
+
+    cfg = load_phases_config()
+    _, models = models_for(cfg, "cra", config_dir())
+    spells = [{"spell_id": 32443, "name": "Flèche de Barrage", "available": True}]
+    bar = [{"bar": 1, "slot": 3, "kind": "spell", "spell_id": 32443, "name": "Flèche de Barrage",
+            "ap_cost": 3, "min_range": 1, "range": 5, "cast_in_line": True,
+            "cast_in_diagonal": False, "requires_los": True, "range_modifiable": True,
+            "effects": [{"action_id": 99, "min": 14, "max": 16}, {"action_id": 5, "min": 1, "max": 1}]}]
+    model = live_spell_models(models, spells, bar, cfg["keys"]["spells"])[0]
+    damage = next(effect for effect in model.effects if effect.kind == "damage")
+    assert model.targeting.max_range == 5
+    assert (damage.min, damage.max) == (14, 16)
+    assert damage.crit_min is None and damage.crit_max is None
+
+
+def test_live_spell_reads_critical_dice_and_probability_for_its_rank():
+    from dofus_brain.skills.fight import live_spell_models
+    spells = [{"spell_id": 123, "name": "Arrow", "available": True}]
+    bar = [{"bar": 1, "slot": 0, "kind": "spell", "spell_id": 123, "name": "Arrow",
+            "ap_cost": 3, "min_range": 1, "range": 5, "critical_hit_probability": 15,
+            "effects": [{"action_id": 98, "min": 10, "max": 12, "target_mask": "A",
+                         "zone": {"shape": 80, "param1": 0, "param2": 0}}],
+            "critical_effects": [{"action_id": 98, "min": 14, "max": 16}]}]
+    model = live_spell_models([], spells, bar, ["&"])[0]
+    assert model.crit == pytest.approx(0.15)
+    assert (model.effects[0].crit_min, model.effects[0].crit_max) == (14, 16)
+
+
+def test_spell_models_are_built_for_any_class_from_live_spell_data():
+    from dofus_brain.skills.fight import live_spell_models
+    spells = [{"spell_id": 1001, "name": "Pression", "level": 2, "available": True},
+              {"spell_id": 1002, "name": "Unknown utility", "level": 1, "available": True}]
+    shortcuts = [
+        {"bar": 1, "slot": 1, "kind": "spell", "spell_id": 1001, "name": "Pression",
+         "ap_cost": 3, "min_range": 1, "range": 2, "requires_los": True,
+         "effects": [{"action_id": 97, "min": 11, "max": 13, "target_mask": "A",
+                      "zone": {"shape": 80, "param1": 1, "param2": 0}}]},
+        {"bar": 1, "slot": 2, "kind": "spell", "spell_id": 1002, "name": "Unknown utility",
+         "ap_cost": 2, "min_range": 0, "range": 0,
+         "effects": [{"action_id": 9999, "min": 1, "max": 1, "zone": {"shape": 80, "param1": 1, "param2": 0}}]},
+    ]
+    models = live_spell_models([], spells, shortcuts, ["&", "é", '"'])
+    assert len(models) == 1
+    pressure = models[0]
+    assert (pressure.name, pressure.spell_id, pressure.key, pressure.pa) == ("Pression", 1001, "é", 3)
+    assert (pressure.effects[0].element, pressure.effects[0].min, pressure.effects[0].max) == ("earth", 11, 13)
+
+
+def test_spell_ids_keep_same_named_variants_separate():
+    from dofus_brain.skills.combat import FightSession
+    from dofus_brain.skills.fight import live_spell_models
+    spells = [{"spell_id": ident, "name": "Shared name", "available": True} for ident in (1, 2)]
+    shortcuts = [{"bar": 1, "slot": ident, "kind": "spell", "spell_id": ident,
+                  "name": "Shared name", "ap_cost": 2, "min_range": 1, "range": 3,
+                  "effects": [{"action_id": 96, "min": 4, "max": 5, "target_mask": "A",
+                               "zone": {"shape": 80, "param1": 1, "param2": 0}}]} for ident in (1, 2)]
+    models = live_spell_models([], spells, shortcuts, ["&", "é", '"'])
+    assert {model.spell_id for model in models} == {1, 2}
+    session = FightSession(models, "ranged")
+    session.start_turn()
+    session.record_cast(models[0], "-1", 100)
+    assert models[1].tracking_key not in session.used
+
+
+def test_live_spell_reports_effects_outside_the_supported_zone():
+    from dofus_brain.skills.fight import _model_live_offensive_spell
+
+    spell = {"spell_id": 1, "name": "Mixed", "ap_cost": 3, "min_range": 1, "range": 3,
+             "effects": [
+                 {"action_id": 97, "min": 5, "max": 7, "target_mask": "A",
+                  "zone": {"shape": 80, "param1": 0, "param2": 0}},
+                 {"action_id": 5, "min": 1, "target_mask": "A",
+                  "zone": {"shape": 67, "param1": 2, "param2": 0}},
+             ]}
+    model = _model_live_offensive_spell(spell, "&")
+    assert [effect.kind for effect in model.effects] == ["damage"]
+    assert model.unmodelled_effects == (5,)
 
 
 def test_tirs_eloignes_only_when_it_enables_a_hit():

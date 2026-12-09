@@ -184,3 +184,77 @@ class HotkeyTap:
         t, self._thread = self._thread, None
         if t is not None and t is not threading.current_thread():
             t.join(timeout=1.0)
+
+
+class LeftClickTap:
+    """Listen-only global left-click observer used by calibration only.
+
+    It never consumes, modifies, or posts an event.  Its lifetime is explicit
+    so normal Dofus operation does not monitor user clicks.
+    """
+
+    def __init__(self, on_click: Callable[[float, float], None]):
+        self.on_click = on_click
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._tap = None
+        self._loop = None
+        self.error: str | None = None
+
+    def _callback(self, proxy, etype, event, refcon):
+        try:
+            if etype in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
+                if self._tap is not None:
+                    Quartz.CGEventTapEnable(self._tap, True)
+                return event
+            if etype == Quartz.kCGEventLeftMouseDown:
+                source = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData)
+                if source != EVENT_MAGIC:
+                    point = Quartz.CGEventGetLocation(event)
+                    self.on_click(float(point.x), float(point.y))
+        except Exception:
+            log.exception("left-click tap callback failed")
+        return event
+
+    def _run(self) -> None:
+        mask = Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
+        self._tap = Quartz.CGEventTapCreate(
+            Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
+            Quartz.kCGEventTapOptionListenOnly, mask, self._callback, None,
+        )
+        if self._tap is None:
+            self.error = "CGEventTapCreate returned NULL (grant Input Monitoring to your terminal)"
+            self._ready.set()
+            return
+        source = Quartz.CFMachPortCreateRunLoopSource(None, self._tap, 0)
+        # Keep a thread-local strong reference for both Add/Remove.  ``stop``
+        # runs on the asyncio/main thread and may clear ``self._loop`` while
+        # this thread is waking up; passing that cleared value to PyObjC's
+        # CFRunLoopRemoveSource is a native NULL dereference (SIGSEGV).
+        loop = Quartz.CFRunLoopGetCurrent()
+        self._loop = loop
+        Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
+        Quartz.CGEventTapEnable(self._tap, True)
+        self._ready.set()
+        while not self._stop.is_set():
+            Quartz.CFRunLoopRunInMode(Quartz.kCFRunLoopDefaultMode, 0.25, False)
+        Quartz.CGEventTapEnable(self._tap, False)
+        Quartz.CFRunLoopRemoveSource(loop, source, Quartz.kCFRunLoopCommonModes)
+
+    def start(self) -> bool:
+        self._thread = threading.Thread(target=self._run, name="calibration-click-tap", daemon=True)
+        self._thread.start()
+        self._ready.wait(3.0)
+        return self._tap is not None and self.error is None
+
+    def stop(self) -> None:
+        self._stop.set()
+        loop = self._loop
+        if loop is not None:
+            Quartz.CFRunLoopStop(loop)
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        if self._loop is loop:
+            self._loop = None

@@ -76,7 +76,7 @@ export class Link {
     const p = id
       ? new Promise<AckResult>((resolve) => {
           const timer = setTimeout(() => { this.pending.delete(id); resolve({ ok: false, error: `no ack for ${type} (timeout)` }); },
-            this.opts.ackTimeoutMs ?? 5000);
+            type === "inventory.cleanup.dump" ? 20000 : (this.opts.ackTimeoutMs ?? 5000));
           this.pending.set(id, { resolve, timer });
         })
       : Promise.resolve<AckResult>({ ok: true });

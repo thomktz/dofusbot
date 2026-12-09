@@ -36,6 +36,27 @@ def test_find_window():
     assert Controller("nothing", backend=b, start_kill_sources=False).find_window() is None
 
 
+def test_combat_input_uses_shorter_pacing_and_keeps_focus_and_click():
+    sleeps = []
+    ctl, backend = make(profile=HumanProfile(seed=1), sleep=sleeps.append)
+    ctl.execute_for_pid(DOFUS_PID, {"kind": "click", "x": 600, "y": 300})
+    normal = sum(sleeps)
+    sleeps.clear()
+    backend.front = 200
+    ctl.execute_combat_for_pid(DOFUS_PID, {"kind": "click", "x": 350, "y": 300})
+    assert sum(sleeps) < normal
+    assert backend.front == DOFUS_PID
+    assert any(event[0] == "mouse" and event[1] == "down" for event in backend.events)
+
+
+def test_foreground_pid_input_does_not_resolve_accessibility_handle(monkeypatch):
+    ctl, backend = make()
+    ctl.find_window_by_pid(DOFUS_PID)  # Populate title-bar metadata.
+    monkeypatch.setattr(ctl, "_ax_handle", lambda *args: pytest.fail("unneeded AX lookup"))
+    ctl.execute_combat_for_pid(DOFUS_PID, {"kind": "key", "key": "o"})
+    assert backend.front == DOFUS_PID
+
+
 def test_find_window_title_via_ax_when_cg_titles_missing():
     b = FakeBackend()
     b.add_window(1, 5, "TextEdit", Rect(0, 0, 500, 500), title=None)
@@ -173,15 +194,10 @@ def test_execute_refusals():
         ctl.execute({"kind": "click", "x": 5, "y": 5})
     ctl.forget_alignment()
     b.front = 200
-    with pytest.raises(WindowNotFrontmost):
-        ctl.execute({"kind": "click", "x": 5, "y": 5})
-    # with keep_on_top enabled it re-activates instead
-    ctl._kot.start()
-    try:
-        ctl.execute({"kind": "click", "x": 5, "y": 5})
-        assert DOFUS_PID in b.activations
-    finally:
-        ctl.keep_on_top(False)
+    # Every real action now activates its target; this cannot depend on the
+    # optional keep-on-top presentation preference.
+    ctl.execute({"kind": "click", "x": 5, "y": 5})
+    assert DOFUS_PID in b.activations
     # covering window in front at the click point
     b.add_window(9, 300, "Notes", Rect(300, 120, 100, 100), title="n")
     with pytest.raises(WindowCovered):
@@ -217,7 +233,9 @@ def test_kill_switch_blocks_execute_and_reset():
 
 
 def test_user_mouse_movement_trips_mid_action():
-    ctl, b = make()
+    # The app intentionally disables mouse-distance interruption by default;
+    # exercise the opt-in behaviour explicitly.
+    ctl, b = make(user_move_threshold=50)
     n = [0]
 
     def hook(backend):
@@ -350,3 +368,45 @@ def test_execute_azerty_spell_key_without_shift():
     ctl.execute({"kind": "key", "key": '"'})
     keys = b.kinds("key")
     assert [(k[1], k[2], k[3], k[4]) for k in keys] == [(20, True, 0, '"'), (20, False, 0, '"')]  # no shift (56)
+
+
+def test_speculative_pointer_move_never_activates_background_window():
+    ctl, backend = make()
+    backend.front = 200
+    with pytest.raises(WindowNotFrontmost):
+        ctl.preposition_for_pid(DOFUS_PID, {'kind': 'move', 'x': 400, 'y': 300})
+    assert backend.front == 200
+    assert not backend.kinds('mouse')
+    with pytest.raises(InvalidAction):
+        ctl.preposition_for_pid(DOFUS_PID, {'kind': 'click', 'x': 400, 'y': 300})
+
+
+def test_combined_cast_moves_and_clicks_after_key_with_live_recheck():
+    ctl, backend = make()
+    checks = []
+    timing = ctl.execute_combat_cast_for_pid(DOFUS_PID, 'o', 400, 300, lambda: checks.append('checked'))
+    events = backend.events
+    key_down = next(i for i, e in enumerate(events) if e[0] == 'key' and e[2] is True)
+    mouse_down = next(i for i, e in enumerate(events) if e[0] == 'mouse' and e[1] == 'down')
+    assert key_down < mouse_down
+    assert len(checks) == 2
+    assert timing['key_ms'] >= 0 and timing['move_and_click_ms'] >= 0
+
+
+def test_combined_cast_sends_control_chord_before_targeting():
+    ctl, backend = make()
+    ctl.execute_combat_cast_for_pid(DOFUS_PID, '5', 400, 300, lambda: None, modifiers=['ctrl'])
+    keys = [(event[1], event[2], event[3]) for event in backend.kinds('key')]
+    assert keys == [(59, True, 0x40000), (23, True, 0x40000), (23, False, 0x40000), (59, False, 0)]
+
+
+def test_combined_cast_refuses_stale_target_before_mouse_down():
+    ctl, backend = make()
+    calls = []
+    def validate():
+        calls.append(1)
+        if len(calls) == 2:
+            raise ValueError('target moved')
+    with pytest.raises(ValueError, match='target moved'):
+        ctl.execute_combat_cast_for_pid(DOFUS_PID, 'o', 400, 300, validate)
+    assert not [e for e in backend.kinds('mouse') if e[1] == 'down']

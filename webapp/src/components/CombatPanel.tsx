@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { AgentStatus, GameState, LogEntry, NpcsList, NetworkScanResult, NetworkScanStatus, OverlayStatus, PlannerStatus } from "../protocol";
 import { describeAction } from "../protocol";
-import { KV, Panel } from "./ui";
+import { KV, MonsterPortrait, Panel } from "./ui";
 
 function GameItemIcon({ id, alt }: { id: number | null | undefined; alt: string }) {
   const [failed, setFailed] = useState(false);
@@ -187,7 +187,7 @@ export function NetworkScanPanel({ network, connected, npcs, onAttackGroup, onTa
               return <div className="entity-card mob-card" key={`${g.entity_id}-${g.cell}`}>
                 <div className="entity-card-head"><strong>Level {total || "?"} · XP {xp != null ? xp.toLocaleString() : "—"}</strong><span className="entity-card-actions"><span className="mono small">cell {g.cell ?? "?"}</span><button className="btn sword small" disabled={!connected || g.entity_id == null} onClick={() => onAttackGroup(g.entity_id)} title="Engage this protocol-identified monster group">⚔</button></span></div>
                 <div className="entity-member-list">{g.members.length ? g.members.map((m, i) => <div className="entity-member" key={`${m.monster_id}-${i}`}>
-                  <span className="ellip">{m.name ?? `Monster ${m.monster_id}`}</span><span className="entity-member-level">lvl {m.level ?? "?"}</span>
+                  <MonsterPortrait id={m.monster_id} /><span className="ellip">{m.name ?? `Monster ${m.monster_id}`}</span><span className="entity-member-level">lvl {m.level ?? "?"}</span>
                 </div>) : <div className="dim small">Members unavailable</div>}</div>
               </div>;
             })}

@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import type { NetworkDialog, NetworkInventory, NetworkQuest, NetworkScanResult, NetworkShortcut, NetworkSpell } from "../protocol";
+import type { NetworkDialog, NetworkInventory, NetworkQuest, NetworkScanResult, NetworkShortcut, NetworkSpell, ServerPayloads } from "../protocol";
 import { Panel } from "./ui";
 
 type Tab = "inventory" | "spells" | "quests" | "dialogue";
@@ -88,10 +88,10 @@ function Quests({ quests, onNext }: { quests: { active: NetworkQuest[]; complete
   return <div className="adventure-content"><Section title="Active quests" count={active.length}>{active.length ? <><button className="btn small" onClick={onNext}>Next verified quest step</button>{active.map(quest => <div className="quest-row" key={quest.quest_id}><strong>{quest.name ?? `Quest ${quest.quest_id}`}</strong>{quest.step_name && <span>{quest.step_name}</span>}{quest.step_description && <small>{quest.step_description}</small>}{quest.objectives?.map(objective => <div className={`quest-objective ${objective.reached ? "done" : ""}`} key={objective.objective_id}><i>{objective.reached ? "✓" : "○"}</i><span>{objective.description ?? objective.type_name ?? `Objective ${objective.objective_id}`}{objective.completion?.max ? ` · ${objective.completion.current}/${objective.completion.max}` : ""}{objective.coords ? ` · (${objective.coords.x}, ${objective.coords.y})` : ""}</span></div>)}</div>)}</> : <Empty text="No active quests have arrived in the current capture." />}</Section>{(quests?.completed.length ?? 0) > 0 && <div className="adventure-muted">{quests!.completed.length} completed quest IDs retained from the character state.</div>}<QuestDatabase /></div>;
 }
 
-function Dialogue({ dialog, onReply, onLeave }: { dialog: NetworkDialog | null | undefined; onReply: (replyId: number) => void; onLeave: () => void }) {
+function Dialogue({ dialog, ocr, onReply, onDumpOcr, onLeave }: { dialog: NetworkDialog | null | undefined; ocr: ServerPayloads["dialog.ocr.status"]; onReply: (replyId: number) => void; onDumpOcr: () => void; onLeave: () => void }) {
   if (!dialog) return <div className="adventure-content"><Empty text="Open an NPC dialogue and every received stage will appear here." /></div>;
   const stages = dialog.stages?.length ? dialog.stages : [{ message_id: dialog.message_id, text: dialog.text, options: dialog.options }];
-  return <div className="adventure-content dialogue-history"><div className="dialogue-npc">{dialog.npc_name ?? "NPC"}<span>{stages.length} stage{stages.length === 1 ? "" : "s"}</span></div>{stages.map((stage, index) => <div className="dialogue-stage" key={`${stage.message_id ?? "?"}-${index}`}><small>Stage {index + 1}</small>{stage.text && <p>{stage.text}</p>}{stage.options?.map(option => index === stages.length - 1 ? <button className="dialogue-option action" key={option.reply_id} onClick={() => onReply(option.reply_id)}>{option.text ?? `Reply ${option.reply_id}`}</button> : <div className="dialogue-option" key={option.reply_id}>{option.text ?? `Reply ${option.reply_id}`}</div>)}</div>)}<button className="btn small" onClick={onLeave}>Leave dialogue</button></div>;
+  return <div className="adventure-content dialogue-history"><div className="dialogue-npc">{dialog.npc_name ?? "NPC"}<span>{stages.length} stage{stages.length === 1 ? "" : "s"}</span></div>{stages.map((stage, index) => <div className="dialogue-stage" key={`${stage.message_id ?? "?"}-${index}`}><small>Stage {index + 1}</small>{stage.text && <p>{stage.text}</p>}{stage.options?.map(option => index === stages.length - 1 ? <button className="dialogue-option action" key={option.reply_id} onClick={() => onReply(option.reply_id)}>{option.text ?? `Reply ${option.reply_id}`}</button> : <div className="dialogue-option" key={option.reply_id}>{option.text ?? `Reply ${option.reply_id}`}</div>)}</div>)}{ocr.state !== "idle" && <details className="dialogue-ocr" open={ocr.state !== "matched"}><summary>OCR localisation · {ocr.state}</summary><div><b>Expected:</b> {ocr.expected ?? "—"}</div>{ocr.match && <div><b>Matched:</b> {ocr.match.text} · score {ocr.match.score} · {ocr.match.x}, {ocr.match.y}</div>}{ocr.error && <div className="bad">{ocr.error}</div>}<div className="dialogue-ocr-lines">{ocr.lines.length ? ocr.lines.map((line, index) => <div key={`${line.region}-${index}`}><small>{line.region} · {Math.round(line.confidence * 100)}%</small>{line.text}</div>) : <span className="dim small">No OCR text was returned.</span>}</div></details>}<div className="row gap"><button className="btn small" onClick={onDumpOcr}>Save OCR debug dump</button><button className="btn small" onClick={onLeave}>Leave dialogue</button></div></div>;
 }
 
 function Section({ title, count, children }: { title: string; count: number; children: ReactNode }) { return <section className="adventure-section"><div className="adventure-section-title"><span>{title}</span><b>{count}</b></div>{children}</section>; }
@@ -102,7 +102,7 @@ function Empty({ text }: { text: string }) { return <div className="adventure-em
  * behave like a game action bar: one window is open at a time and the bar is
  * always available at the bottom of the dashboard.
  */
-export function AdventurePanel({ result, onReply, onLeave, onUseItem, onQuestNext }: { result: NetworkScanResult | null; onReply: (replyId: number) => void; onLeave: () => void; onUseItem: (uid: number) => void; onQuestNext: () => void }) {
+export function AdventurePanel({ result, dialogOcr, onReply, onDumpOcr, onLeave, onUseItem, onQuestNext }: { result: NetworkScanResult | null; dialogOcr: ServerPayloads["dialog.ocr.status"]; onReply: (replyId: number) => void; onDumpOcr: () => void; onLeave: () => void; onUseItem: (uid: number) => void; onQuestNext: () => void }) {
   const [tab, setTab] = useState<Tab | null>(null);
   const dialogCount = result?.dialog?.stages?.length ?? (result?.dialog ? 1 : 0);
   const tabs: { id: Tab; label: string; count?: number }[] = [
@@ -113,11 +113,11 @@ export function AdventurePanel({ result, onReply, onLeave, onUseItem, onQuestNex
   ];
   const title = tabs.find(item => item.id === tab)?.label;
   return <>
-    {tab && <Panel title={title ?? "Character"} testId="adventure-panel" right={<button className="adventure-close" aria-label={`Close ${title}`} onClick={() => setTab(null)}>×</button>}>
+    {tab && <Panel className="adventure-drawer" title={title ?? "Character"} testId="adventure-panel" right={<button className="adventure-close" aria-label={`Close ${title}`} onClick={() => setTab(null)}>×</button>}>
       {tab === "inventory" && <Inventory inventory={result?.inventory} onUse={onUseItem} />}
       {tab === "spells" && <Spells spells={result?.spells ?? []} shortcuts={result?.shortcuts ?? []} />}
       {tab === "quests" && <Quests quests={result?.quests} onNext={onQuestNext} />}
-      {tab === "dialogue" && <Dialogue dialog={result?.dialog} onReply={onReply} onLeave={onLeave} />}
+      {tab === "dialogue" && <Dialogue dialog={result?.dialog} ocr={dialogOcr} onReply={onReply} onDumpOcr={onDumpOcr} onLeave={onLeave} />}
     </Panel>}
     <nav className="adventure-taskbar" aria-label="Character windows">
       {tabs.map(item => <button key={item.id} className={tab === item.id ? "active" : ""} aria-pressed={tab === item.id} onClick={() => setTab(current => current === item.id ? null : item.id)}>

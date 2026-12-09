@@ -328,6 +328,9 @@ export class MockBackend implements InProcessServer {
       case "fight.semi_auto":
         this.log("info", "user", "semi-auto fight: challenges skipped, PRÊT pressed");
         return { ok: true };
+      case "fight.auto.stop":
+        this.log("info", "user", "auto-fight stopped");
+        return { ok: true };
       case "map.move":
         this.log("info", "user", `map move requested: ${m.payload.direction}`);
         return { ok: true };

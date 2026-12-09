@@ -5,6 +5,9 @@ Ollama returns durations in nanoseconds: load_duration, prompt_eval_count/durati
 (prefill incl. image tokens), eval_count/duration (generation)."""
 from __future__ import annotations
 
+import json
+import logging
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,20 +16,35 @@ from .base import LLMClient, LLMError, LLMResponse, Timings
 from .images import ImageInput, encode_image
 
 NS = 1e-6  # ns -> ms
+log = logging.getLogger(__name__)
 
 
 class OllamaClient(LLMClient):
     backend = "ollama"
 
     def __init__(self, model: str = "qwen3.5:4b", url: str = "http://127.0.0.1:11434",
-                 keep_alive: str | int | None = "10m", num_ctx: int | None = 4096, think: bool | None = False,
+                 keep_alive: str | int | None = "30s", num_ctx: int | None = 2048, think: bool | None = False,
+                 dialogue_trace_path: str | None = None, dialogue_trace_npc: str | None = None,
                  **kw: Any):
         super().__init__(model, **kw)
         self.url = url.rstrip("/")
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
         self.think = think
+        self._dialogue_trace_path = Path(dialogue_trace_path) if dialogue_trace_path else None
+        self._dialogue_trace_npc = dialogue_trace_npc
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_s, connect=5.0))
+        self._vision_capability: bool | None = None
+
+    async def supports_vision(self) -> bool:
+        if self._vision_capability is None:
+            try:
+                response = await self._http.post(f"{self.url}/api/show", json={"model": self.model})
+                response.raise_for_status()
+                self._vision_capability = "vision" in (response.json().get("capabilities") or [])
+            except (httpx.HTTPError, ValueError, TypeError):
+                return False  # retry discovery next time rather than caching failure
+        return self._vision_capability
 
     def _payload(self, messages: list[dict], images: list[ImageInput], json_mode: bool, schema: dict | None,
                  max_tokens: int | None, stream: bool = False) -> dict:
@@ -55,6 +73,21 @@ class OllamaClient(LLMClient):
         if r.status_code == 400 and "think" in payload and "think" in r.text.lower():
             payload = {k: v for k, v in payload.items() if k != "think"}  # model without thinking support
             r = await self._http.post(f"{self.url}/api/chat", json=payload)
+        path = self._dialogue_trace_path
+        if path is not None and r.is_success:
+            prompt = payload["messages"][-1]["content"]
+            npc = self._dialogue_trace_npc
+            if ("Decide whether the open conversation can produce the requested in-game effect." in prompt
+                    and '"quest_progress":' in prompt
+                    and (npc is None or f'"npc": {json.dumps(npc, ensure_ascii=False)}' in prompt)):
+                self._dialogue_trace_path = None
+                trace = {"request": json.loads(r.request.content), "response": r.json()}
+                try:
+                    with path.open("x", encoding="utf-8") as file:
+                        json.dump(trace, file, ensure_ascii=False, indent=2)
+                        file.write("\n")
+                except OSError:
+                    log.exception("Could not save the requested Ollama dialogue trace")
         if r.status_code == 404:
             raise LLMError(f"ollama: model {self.model!r} not found; run `ollama pull {self.model}`")
         if r.status_code >= 400:

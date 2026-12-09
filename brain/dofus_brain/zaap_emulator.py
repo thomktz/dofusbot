@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import socketserver
 import threading
 from typing import Any
@@ -28,6 +29,32 @@ class _BoundServerSocket(TSocket.TServerSocket):
     def listen(self) -> None:
         if self.handle is None:
             super().listen()
+
+
+class _StoppableThreadedServer(TServer.TThreadedServer):
+    """Thrift's stock serve loop catches closed-socket errors forever."""
+
+    def __init__(self, *args: Any):
+        super().__init__(*args)
+        self.stopping = threading.Event()
+
+    def serve(self) -> None:
+        self.serverTransport.listen()
+        self.serverTransport.handle.settimeout(0.25)
+        while not self.stopping.is_set():
+            try:
+                client = self.serverTransport.accept()
+            except socket.timeout:
+                continue
+            except Exception:
+                if self.stopping.is_set():
+                    break
+                log.exception("Zaap listener accept failed")
+                # A persistent listener error must not become a busy log loop.
+                self.stopping.wait(1.0)
+                continue
+            if client:
+                threading.Thread(target=self.handle, args=(client,), daemon=True).start()
 
 
 class _Handler:
@@ -138,7 +165,7 @@ class ZaapEmulator:
         handler = _Handler(token, info, self.haapi_key)
         transport = _BoundServerSocket(host="127.0.0.1", port=self.port)
         transport.listen()
-        self._server = TServer.TThreadedServer(
+        self._server = _StoppableThreadedServer(
             _Processor(handler), transport,
             TTransport.TBufferedTransportFactory(),
             TBinaryProtocol.TBinaryProtocolFactory(),
@@ -148,8 +175,11 @@ class ZaapEmulator:
 
     def stop(self) -> None:
         if self._server is not None:
-            # thrift's Python TServer has no public stop() method; closing the
-            # listening transport makes serve() return on the next accept.
+            server, thread = self._server, self._thread
+            server.stopping.set()
+            if thread is not None:
+                thread.join(timeout=2)
             with __import__("contextlib").suppress(Exception):
-                self._server.serverTransport.close()
+                server.serverTransport.close()
             self._server = None
+            self._thread = None

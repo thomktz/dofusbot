@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import getpass
+import pwd
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,8 +48,33 @@ class DirectProcess:
 
 
 def spawn_without_injection(command: Sequence[str], environment: dict[str, str]) -> DirectProcess:
-    """Launch Dofus normally; networking is intercepted by macOS itself."""
-    process = subprocess.Popen(list(command), env=environment)
+    """Launch Dofus normally in the logged-in desktop user's context.
+
+    ``sudo ./run.sh`` is useful for the passive packet listener, but a Unity
+    game launched as root gets a separate ``~/Library`` and consequently an
+    empty set of Dofus preferences (notably user shortcut overrides).  Direct
+    native mode needs no task-port privilege, so demote just the game child
+    back to the user who invoked sudo.  The listener/backend remain root.
+    """
+    env = dict(environment)
+    preexec_fn = None
+    if sys.platform == "darwin" and os.geteuid() == 0:
+        desktop_user = os.environ.get("SUDO_USER", "").strip()
+        if desktop_user and desktop_user != "root":
+            try:
+                identity = pwd.getpwnam(desktop_user)
+            except KeyError:
+                identity = None
+            if identity is not None:
+                env.update({"HOME": identity.pw_dir, "USER": identity.pw_name, "LOGNAME": identity.pw_name})
+
+                def demote() -> None:
+                    os.initgroups(identity.pw_name, identity.pw_gid)
+                    os.setgid(identity.pw_gid)
+                    os.setuid(identity.pw_uid)
+
+                preexec_fn = demote
+    process = subprocess.Popen(list(command), env=env, preexec_fn=preexec_fn)
     return DirectProcess(int(process.pid), process)
 
 

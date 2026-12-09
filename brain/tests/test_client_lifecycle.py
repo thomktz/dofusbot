@@ -18,3 +18,11 @@ def test_client_cannot_be_launched_twice_from_one_profile():
         assert "already" in str(exc)
     else:
         raise AssertionError("second launch must not share the client record")
+
+
+def test_stopped_profile_can_be_launched_again():
+    manager = ClientLifecycleManager(); manager.mark_launched("main", 1)
+    manager.mark_stopped("main")
+
+    assert manager.get_or_create("main").state == "idle"
+    assert manager.mark_launched("main", 2).pid == 2

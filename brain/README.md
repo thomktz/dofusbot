@@ -1,6 +1,6 @@
 # dofus_brain
 
-The backend and agent loop (Python ≥ 3.11). It runs perception (screen classification, OCR, HUD/fight/dialog readers), game state, planners, the local-LLM client, and the WebSocket server the webapp talks to (`shared/protocol.md` §2). It drives the game through `dofus_control`, or through `dofus_brain.mock_control` (fixture screenshots) with `--mock` or off macOS.
+The backend and agent loop (Python ≥ 3.11). It runs passive Dofus protocol parsing, installed-asset enrichment, Apple Vision OCR when explicitly needed, calibrated macOS UI control, local planning, and the WebSocket server used by the dashboard.
 
 ## Install
 
@@ -20,7 +20,12 @@ python -m dofus_brain.server --app TextEdit --mode observe   # try the pipeline 
 
 Flags: `--host 127.0.0.1 --port 8765`, `--mode observe|assist|auto`, `--planner noop|demo`, `--llm ollama|mlx|mock`, `--model NAME`, `--title X`, `--log-level`.
 
-The server starts in `observe` mode, so it sends no input until you switch modes from the dashboard. Esc in the dashboard (or ctrl+alt+cmd+K anywhere) trips the kill switch.
+On native macOS, launch and sign in through the official Ankama Launcher first.
+Then press **Start listening** in the dashboard. The listener records only the
+live game traffic on the active default-route interface; macOS elevation is
+used only for `tcpdump`. Dofus and the dashboard remain your desktop user.
+
+The server starts in `observe` mode, so it sends no input until you switch modes from the dashboard. Native actions require a live listener and make a single calibrated UI click/key action against the real Dofus window. Saved PCAPs are read-only. Esc in the dashboard (or ctrl+alt+cmd+K anywhere) trips the kill switch.
 
 ## Local LLM
 

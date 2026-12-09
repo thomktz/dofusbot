@@ -10,6 +10,7 @@ import secrets
 import string
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode
 
 import requests
@@ -103,7 +104,7 @@ def _raise(response: requests.Response, action: str) -> None:
     raise RuntimeError(f"Ankama {action} failed ({response.status_code}): {body}")
 
 
-async def authenticate(path: Path) -> dict:
+async def authenticate(path: Path, login: Any | None = None) -> dict:
     """Open a headed Chrome login and capture the zaap:// callback URL."""
     from playwright.async_api import async_playwright
     from playwright.async_api import Error as PlaywrightError
@@ -113,6 +114,23 @@ async def authenticate(path: Path) -> dict:
         browser = await pw.chromium.launch(headless=False, executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
         page = await browser.new_page()
         await page.goto(login_url(verifier), wait_until="domcontentloaded", timeout=60_000)
+        # Credentials originate from the local Keychain and are used only to
+        # prefill the headed Ankama page.  We deliberately do not submit the
+        # form: MFA, CAPTCHA, and security-shield choices remain visible to
+        # and confirmed by the account owner.
+        if login is not None:
+            async def fill_first(selectors: list[str], value: str) -> bool:
+                for selector in selectors:
+                    field = page.locator(selector).first
+                    try:
+                        if await field.count() and await field.is_visible():
+                            await field.fill(value)
+                            return True
+                    except PlaywrightError:
+                        continue
+                return False
+            await fill_first(["input[type='email']", "input[name*='email' i]", "input[name*='login' i]"], str(login.email))
+            await fill_first(["input[type='password']", "input[name*='password' i]"], str(login.password))
         code: str | None = None
         for _ in range(180):
             await asyncio.sleep(1)

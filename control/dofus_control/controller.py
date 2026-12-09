@@ -94,6 +94,13 @@ class Controller:
         self._lock = threading.RLock()
         self._ks = KillSwitch(user_move_threshold)
         self._driver = InputDriver(self.b, self._ks, self.profile, sleep=sleep, layout=keyboard_layout)
+        # Combat already waits for a protocol acknowledgement after each
+        # action. Avoid stacking the general UI's long post-action pauses on
+        # top of that barrier, while keeping short key/click holds.
+        self._combat_profile = HumanProfile(move_ms=(45.0, 110.0), step_ms=25.0, min_steps=2,
+                                            overshoot_prob=0.0, hold_ms=(35.0, 55.0),
+                                            key_gap_ms=(35.0, 55.0), post_pause_ms=(20.0, 50.0))
+        self._combat_driver = InputDriver(self.b, self._ks, self._combat_profile, sleep=sleep, layout=keyboard_layout)
         self._kot = KeepOnTop(self._kot_tick, self._kot_suppressed, interval=keep_on_top_interval)
         self._expected_content: Rect | None = None
         self._tb_cache: dict[int, float] = {}
@@ -145,6 +152,21 @@ class Controller:
         self.last_window = info
         return info
 
+    def find_window_by_pid(self, pid: int) -> WindowInfo | None:
+        """Return this app's largest normal window belonging to ``pid``.
+
+        A multi-client layout must never use the historical ``find_window``
+        heuristic: that picks whichever Dofus window happens to be largest.
+        """
+        candidates = [raw for raw in self.b.list_windows()
+                      if raw.pid == int(pid) and matches(raw, self.app_name, None)]
+        if not candidates:
+            return None
+        raw = max(candidates, key=lambda item: item.bounds.area)
+        info = self._to_info(raw)
+        self.last_window = info
+        return info
+
     def focus(self) -> None:
         """Bring the selected app window to the front before a user-requested action."""
         win = self.find_window()
@@ -152,6 +174,23 @@ class Controller:
             raise WindowNotFound(f"{self.app_name or 'target'} window not found")
         if not self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame)):
             raise WindowNotFrontmost(f"could not focus {win.app}")
+        # NSWorkspace activation is asynchronous.  Returning immediately here
+        # made the next key occasionally land in the dashboard/browser even
+        # though we had requested Dofus activation.  Match the PID-scoped
+        # controller path and wait for macOS to actually make it frontmost.
+        if self.require_frontmost:
+            for _ in range(10):
+                if self.b.frontmost_pid() == win.pid:
+                    return
+                self._sleep(0.05)
+            raise WindowNotFrontmost(f"{win.app} did not become frontmost after activation")
+
+    def focus_pid(self, pid: int) -> None:
+        win = self.find_window_by_pid(pid)
+        if win is None:
+            raise WindowNotFound(f"Dofus window for pid {pid} not found")
+        if not self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame)):
+            raise WindowNotFrontmost(f"could not focus Dofus pid {pid}")
 
     def _ax_title(self, w: RawWindow) -> str | None:
         if w.window_id not in self._title_cache:
@@ -219,71 +258,88 @@ class Controller:
             win = self.find_window()
             if win is None:
                 raise WindowNotFound(self._not_found_msg())
-            tb = win.title_bar_height
-            want = frame_for_content(target, tb) if content else target
-            handle = self._ax_handle(win.window_id, win.pid, win.frame)
-            if handle is None:
-                raise AlignmentFailed(
-                    f"no Accessibility window for {win.app!r} (pid {win.pid}); is it a normal window?"
-                )
-            # A Unity window launched by the local Zaap adapter may initially
-            # honour its previous fullscreen state. AX size changes are ignored
-            # in that state, so leave it before applying the validated slot.
-            exit_fullscreen = getattr(self.b, "ax_exit_fullscreen", None)
-            if callable(exit_fullscreen) and not exit_fullscreen(handle):
-                log.debug("could not leave fullscreen before alignment")
-            tol = self.align_tolerance
-            history: list[Rect] = []
-            got: Rect | None = None
-            attempts = 0
-            for attempt in range(1, self.align_attempts + 1):
-                attempts = attempt
-                # position, size, position: macOS may shift a window that would
-                # not fit on screen at its old position after the resize
-                self.b.ax_set_position(handle, want.x, want.y)
-                self.b.ax_set_size(handle, want.w, want.h)
-                self.b.ax_set_position(handle, want.x, want.y)
-                self._sleep(0.05 * attempt)
-                got = self.b.ax_get_frame(handle)
-                if got is not None:
-                    history.append(got)
-                    if got.approx_equal(want, tol):
-                        break
-                    # stop early if the app clearly enforces this size
-                    if len(history) >= 2 and history[-1].approx_equal(history[-2], 0.5):
-                        break
-            pos_ok = got is not None and abs(got.x - want.x) <= tol and abs(got.y - want.y) <= tol
-            size_ok = got is not None and abs(got.w - want.w) <= tol and abs(got.h - want.h) <= tol
-            note = None
-            if got is None:
-                note = "could not read the window frame back via Accessibility"
-            elif not pos_ok:
-                note = (
-                    f"window top-left is at ({got.x:g},{got.y:g}), wanted ({want.x:g},{want.y:g}); "
-                    "macOS keeps title bars below the menu bar and on a display"
-                )
-            elif not size_ok:
-                note = (
-                    f"app kept size {got.w:g}x{got.h:g} instead of {want.w:g}x{want.h:g} "
-                    "(minimum size or fixed aspect ratio)"
-                )
-            self.last_align = AlignResult(want, got, attempts, pos_ok, size_ok, note, history)
-            if got is None or not pos_ok or (strict and not size_ok):
-                raise AlignmentFailed(note or "alignment failed")
-            # Re-read through CGWindowList (what everything else uses); it can lag AX briefly.
-            final = None
-            for _ in range(10):
-                final = self.find_window()
-                if final is not None and final.frame.approx_equal(got, 1.0):
+            return self._align_window_info(win, target, content, strict)
+
+    def align_window_by_pid(self, pid: int, target: Rect, content: bool = True, strict: bool = False) -> WindowInfo:
+        """Move/resize exactly one Dofus client, identified by its launched PID."""
+        if not target.is_finite() or target.w <= 0 or target.h <= 0:
+            raise AlignmentFailed(f"invalid target rect {target}")
+        with self._lock:
+            self._require("accessibility")
+            win = self.find_window_by_pid(pid)
+            if win is None:
+                raise WindowNotFound(f"Dofus window for pid {pid} not found")
+            return self._align_window_info(win, target, content, strict)
+
+    def _align_window_info(self, win: WindowInfo, target: Rect, content: bool, strict: bool) -> WindowInfo:
+        """Shared implementation after the target window has been selected."""
+        if not target.is_finite() or target.w <= 0 or target.h <= 0:
+            raise AlignmentFailed(f"invalid target rect {target}")
+        tb = win.title_bar_height
+        want = frame_for_content(target, tb) if content else target
+        handle = self._ax_handle(win.window_id, win.pid, win.frame)
+        if handle is None:
+            raise AlignmentFailed(
+                f"no Accessibility window for {win.app!r} (pid {win.pid}); is it a normal window?"
+            )
+        # A Unity window launched by the local Zaap adapter may initially
+        # honour its previous fullscreen state. AX size changes are ignored
+        # in that state, so leave it before applying the validated slot.
+        exit_fullscreen = getattr(self.b, "ax_exit_fullscreen", None)
+        if callable(exit_fullscreen) and not exit_fullscreen(handle):
+            log.debug("could not leave fullscreen before alignment")
+        tol = self.align_tolerance
+        history: list[Rect] = []
+        got: Rect | None = None
+        attempts = 0
+        for attempt in range(1, self.align_attempts + 1):
+            attempts = attempt
+            # position, size, position: macOS may shift a window that would
+            # not fit on screen at its old position after the resize
+            self.b.ax_set_position(handle, want.x, want.y)
+            self.b.ax_set_size(handle, want.w, want.h)
+            self.b.ax_set_position(handle, want.x, want.y)
+            self._sleep(0.05 * attempt)
+            got = self.b.ax_get_frame(handle)
+            if got is not None:
+                history.append(got)
+                if got.approx_equal(want, tol):
                     break
-                self._sleep(0.03)
-            if final is None:
-                raise WindowNotFound("window disappeared during alignment")
-            final.aligned = pos_ok and size_ok
-            final.note = note
-            self._expected_content = final.content if content else content_from_frame(final.frame, tb)
-            self.last_window = final
-            return final
+                # stop early if the app clearly enforces this size
+                if len(history) >= 2 and history[-1].approx_equal(history[-2], 0.5):
+                    break
+        pos_ok = got is not None and abs(got.x - want.x) <= tol and abs(got.y - want.y) <= tol
+        size_ok = got is not None and abs(got.w - want.w) <= tol and abs(got.h - want.h) <= tol
+        note = None
+        if got is None:
+            note = "could not read the window frame back via Accessibility"
+        elif not pos_ok:
+            note = (
+                f"window top-left is at ({got.x:g},{got.y:g}), wanted ({want.x:g},{want.y:g}); "
+                "macOS keeps title bars below the menu bar and on a display"
+            )
+        elif not size_ok:
+            note = (
+                f"app kept size {got.w:g}x{got.h:g} instead of {want.w:g}x{want.h:g} "
+                "(minimum size or fixed aspect ratio)"
+            )
+        self.last_align = AlignResult(want, got, attempts, pos_ok, size_ok, note, history)
+        if got is None or not pos_ok or (strict and not size_ok):
+            raise AlignmentFailed(note or "alignment failed")
+        # Re-read through CGWindowList (what everything else uses); it can lag AX briefly.
+        final = None
+        for _ in range(10):
+            final = self.find_window_by_pid(win.pid)
+            if final is not None and final.frame.approx_equal(got, 1.0):
+                break
+            self._sleep(0.03)
+        if final is None:
+            raise WindowNotFound("window disappeared during alignment")
+        final.aligned = pos_ok and size_ok
+        final.note = note
+        self._expected_content = final.content if content else content_from_frame(final.frame, tb)
+        self.last_window = final
+        return final
 
     def forget_alignment(self) -> None:
         """Stop refusing actions when the window is not where align_window() put it."""
@@ -352,6 +408,22 @@ class Controller:
             win = self.find_window()
             if win is None:
                 raise WindowNotFound(self._not_found_msg())
+            img = self.b.capture_window(win.window_id)
+            disp = self._display_for(win.frame)
+            crop, scale = crop_content(img, win.frame, win.content, disp.scale if disp else None)
+            return Frame(image=crop, scale=scale, ts=_now_ms(), window=win)
+
+    def capture_for_pid(self, pid: int) -> Frame:
+        """Capture one explicit Dofus client's content area.
+
+        This is deliberately separate from :meth:`capture`: a tiled
+        multi-account session must never OCR whichever same-named window is
+        currently largest.
+        """
+        with self._lock:
+            win = self.find_window_by_pid(int(pid))
+            if win is None:
+                raise WindowNotFound(f"Dofus window for pid {pid} not found")
             img = self.b.capture_window(win.window_id)
             disp = self._display_for(win.frame)
             crop, scale = crop_content(img, win.frame, win.content, disp.scale if disp else None)
@@ -497,6 +569,122 @@ class Controller:
                     self._driver.type_text(a["text"])
         self._driver.sleep_ms(self.profile.post_pause())
 
+    def execute_for_pid(self, pid: int, action: dict, *, fast: bool = False, allow_activation: bool = True) -> dict[str, float] | None:
+        """Execute local window coordinates against one explicit Dofus PID."""
+        self._ks.check()
+        a = validate_action(action, self.layout)
+        driver = self._combat_driver if fast else self._driver
+        profile = self._combat_profile if fast else self.profile
+        if a["kind"] == "wait":
+            driver.sleep_ms(a["ms"]); return
+        started = time.perf_counter()
+        with self._lock:
+            locked = time.perf_counter()
+            win = self.find_window_by_pid(int(pid))
+            if win is None:
+                raise WindowNotFound(f"Dofus window for pid {pid} not found")
+            window_found = time.perf_counter()
+            if (self.require_frontmost or not allow_activation) and self.b.frontmost_pid() != win.pid:
+                if not allow_activation:
+                    raise WindowNotFrontmost(f"Dofus pid {pid} is not frontmost; speculative movement skipped")
+                # Resolving the Accessibility window can block; it is only
+                # needed for activation, not for input to a foreground PID.
+                handle = self._ax_handle(win.window_id, win.pid, win.frame)
+                self.b.activate(win.pid, handle)
+                for _ in range(10):
+                    self._sleep(0.05)
+                    if self.b.frontmost_pid() == win.pid:
+                        break
+            if (self.require_frontmost or not allow_activation) and self.b.frontmost_pid() != win.pid:
+                raise WindowNotFrontmost(f"Dofus pid {pid} could not be focused")
+            focused = time.perf_counter()
+            c = win.content
+            check_in_window(a, c.w, c.h)
+            local = Rect(0, 0, c.w, c.h)
+            def to_screen(x: float, y: float) -> tuple[float, float]:
+                x, y = self.profile.jitter(x, y, exact=a["exact"])
+                x, y = clamp_to_rect(x, y, local)
+                sx, sy = window_to_screen(c, x, y)
+                self._guard_point(win, sx, sy)
+                return sx, sy
+            with self._ks.action(self.b.mouse_position()):
+                driver_started = time.perf_counter()
+                if a["kind"] == "click": driver.click(*to_screen(a["x"], a["y"]), a["button"], a["double"])
+                elif a["kind"] == "move": driver.move(*to_screen(a["x"], a["y"]))
+                elif a["kind"] == "key": driver.key(a["key"], a["modifiers"])
+                elif a["kind"] == "type": driver.type_text(a["text"])
+                elif a["kind"] == "scroll": driver.scroll(*to_screen(a["x"], a["y"]), a["dy"])
+                elif a["kind"] == "drag": driver.drag(*to_screen(a["x"], a["y"]), *to_screen(a["to_x"], a["to_y"]))
+                driven = time.perf_counter()
+        driver.sleep_ms(profile.post_pause())
+        timings = {"controller_lock_ms": round((locked-started)*1000, 1),
+                   "window_lookup_ms": round((window_found-locked)*1000, 1),
+                   "focus_ms": round((focused-window_found)*1000, 1),
+                   "input_ms": round((driven-driver_started)*1000, 1),
+                   "post_pause_ms": round((time.perf_counter()-driven)*1000, 1)}
+        if a["kind"] == "click":
+            timings.update(driver.last_timing)
+        return timings
+
+    def execute_combat_for_pid(self, pid: int, action: dict) -> dict[str, float] | None:
+        """Run a single protocol-confirmed combat input with shorter pacing."""
+        return self.execute_for_pid(pid, action, fast=True)
+
+    def execute_combat_cast_for_pid(self, pid: int, key: str, x: float, y: float,
+                                    validate: Callable[[], None], *, modifiers=()) -> dict[str, float]:
+        """Select and target a spell in one guarded native input sequence."""
+        key_action = validate_action({"kind": "key", "key": key, "modifiers": modifiers}, self.layout)
+        click_action = validate_action({"kind": "click", "x": x, "y": y, "exact": True}, self.layout)
+        started = time.perf_counter()
+        with self._lock:
+            locked = time.perf_counter()
+            win = self.find_window_by_pid(int(pid))
+            if win is None:
+                raise WindowNotFound(f"Dofus window for pid {pid} not found")
+            found = time.perf_counter()
+            if self.require_frontmost and self.b.frontmost_pid() != win.pid:
+                self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame))
+                for _ in range(10):
+                    self._sleep(0.05)
+                    if self.b.frontmost_pid() == win.pid:
+                        break
+            if self.require_frontmost and self.b.frontmost_pid() != win.pid:
+                raise WindowNotFrontmost(f"Dofus pid {pid} could not be focused")
+            focused = time.perf_counter()
+            c = win.content
+            check_in_window(click_action, c.w, c.h)
+            sx, sy = window_to_screen(c, click_action["x"], click_action["y"])
+            self._guard_point(win, sx, sy)
+            validate()
+            with self._ks.action(self.b.mouse_position()):
+                key_start = time.perf_counter()
+                self._combat_driver.key(key_action["key"], key_action["modifiers"])
+                key_done = time.perf_counter()
+                def before_press() -> None:
+                    # Let targeting mode initialize, overlapping the wait
+                    # with mouse travel instead of holding the event loop.
+                    remaining = 0.06 - (time.perf_counter() - key_done)
+                    if remaining > 0:
+                        self._combat_driver.sleep_ms(remaining * 1000)
+                    validate()
+                    if self.require_frontmost and self.b.frontmost_pid() != win.pid:
+                        raise WindowNotFrontmost("Dofus lost focus before the spell click")
+                self._combat_driver.click(sx, sy, before_press=before_press)
+                clicked = time.perf_counter()
+        result = {"controller_lock_ms": round((locked-started)*1000, 1),
+                  "window_lookup_ms": round((found-locked)*1000, 1),
+                  "focus_ms": round((focused-found)*1000, 1),
+                  "key_ms": round((key_done-key_start)*1000, 1),
+                  "move_and_click_ms": round((clicked-key_done)*1000, 1)}
+        result.update(self._combat_driver.last_timing)
+        return result
+
+    def preposition_for_pid(self, pid: int, action: dict) -> None:
+        """Move only; never pull a background game forward for speculation."""
+        if action.get("kind") != "move":
+            raise InvalidAction("speculative input may only move the pointer")
+        self.execute_for_pid(pid, action, fast=True, allow_activation=False)
+
     def _prepare_window(self) -> WindowInfo:
         win = self.find_window()
         if win is None:
@@ -509,7 +697,12 @@ class Controller:
             )
         if self.require_frontmost:
             front = self.b.frontmost_pid()
-            if front != win.pid and self._kot.enabled and not self._kot.paused and not self._kot_suppressed():
+            if front != win.pid:
+                # An action is always addressed to its Dofus window.  "keep
+                # on top" is a UI preference, not a prerequisite for safely
+                # bringing that target forward immediately before input.
+                # Without this unconditional activation a dashboard button
+                # could leave Safari frontmost and make a map key a no-op.
                 self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame))
                 for _ in range(10):
                     self._sleep(0.05)
@@ -538,11 +731,18 @@ class Controller:
 
     # ================================================================ kill switch
     def start_kill_sources(self) -> None:
-        """Start the hotkey event tap and the corner / mouse-movement monitor."""
+        """Start the F8 emergency listener and movement monitor.
+
+        The app’s dashboard is a normal place to park the pointer.  A global
+        top-left-corner kill switch therefore makes native UI actions fail
+        spuriously after a dashboard click.  Keep the reusable monitor's
+        corner feature for callers that explicitly need it, but production
+        Dofus control uses the intentional F8 key instead.
+        """
         if self._hotkey_stop is None:
             try:
                 self._hotkey_stop = self.b.start_hotkey_listener(
-                    lambda: self._ks.trip("hotkey ctrl+alt+cmd+K")
+                    lambda: self._ks.trip("hotkey F8")
                 )
             except Exception:
                 log.exception("hotkey listener failed")
@@ -550,7 +750,7 @@ class Controller:
             self.hotkey_via_event_tap = self._hotkey_stop is not None
             if not self.hotkey_via_event_tap:
                 log.warning(
-                    "ctrl+alt+cmd+K event tap unavailable (grant Input Monitoring); "
+                    "F8 event tap unavailable (grant Input Monitoring); "
                     "falling back to key-state polling"
                 )
         if self._monitor is None:
@@ -559,6 +759,7 @@ class Controller:
                 get_mouse=self.b.mouse_position,
                 get_displays=lambda: [d.bounds for d in self.b.displays()],
                 hotkey_down=None if self.hotkey_via_event_tap else self.b.kill_hotkey_down,
+                corner_enabled=False,
             )
             self._monitor.start()
 
@@ -579,6 +780,15 @@ class Controller:
     def on_kill(self, callback: Callable[[str], None]) -> None:
         """``callback(reason)`` is called from any thread when the kill switch trips."""
         self._ks.on_kill(callback)
+
+    def start_left_click_listener(self, on_click: Callable[[float, float], None]) -> Callable[[], None] | None:
+        """Observe real left clicks for an explicitly armed calibration session.
+
+        The platform backend uses a listen-only event tap; no input is altered
+        and callers own the returned stop function.
+        """
+        starter = getattr(self.b, "start_left_click_listener", None)
+        return starter(on_click) if callable(starter) else None
 
     @property
     def killswitch(self) -> KillSwitch:

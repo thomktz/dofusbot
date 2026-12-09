@@ -31,6 +31,7 @@ class InputDriver:
         self.p = profile
         self._sleep_fn = sleep
         self.layout = layout
+        self.last_timing: dict[str, float] = {}
 
     # -- primitives -------------------------------------------------------------
     def sleep_ms(self, ms: float) -> None:
@@ -62,9 +63,15 @@ class InputDriver:
             self._post_mouse(kind, px, py, drag_button or "left")
 
     # -- actions (screen points) ------------------------------------------------------
-    def click(self, x: float, y: float, button: str = "left", double: bool = False) -> None:
+    def click(self, x: float, y: float, button: str = "left", double: bool = False,
+              before_press: Callable[[], None] | None = None) -> None:
+        started = time.perf_counter()
         self.move_to(x, y)
+        moved = time.perf_counter()
         self.sleep_ms(self.p.scaled(self.p.uniform((20.0, 60.0))))  # settle before pressing
+        pressed = time.perf_counter()
+        if before_press is not None:
+            before_press()
         clicks = 2 if double else 1
         for n in range(1, clicks + 1):
             self._post_mouse("down", x, y, button, n)
@@ -72,6 +79,10 @@ class InputDriver:
             self._post_mouse("up", x, y, button, n)
             if n < clicks:
                 self.sleep_ms(self.p.double_click_gap())
+        finished = time.perf_counter()
+        self.last_timing = {"mouse_move_ms": round((moved-started)*1000, 1),
+                            "settle_ms": round((pressed-moved)*1000, 1),
+                            "button_ms": round((finished-pressed)*1000, 1)}
 
     def move(self, x: float, y: float) -> None:
         self.move_to(x, y)

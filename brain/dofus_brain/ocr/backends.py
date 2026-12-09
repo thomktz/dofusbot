@@ -85,7 +85,9 @@ class VisionOCR:
         if h == 0 or w == 0:
             return []
         buf = io.BytesIO()
-        Image.fromarray(np.ascontiguousarray(img)).save(buf, format="PNG")
+        # This PNG stays in RAM and goes straight to Apple Vision. Spend
+        # less CPU on lossless compression while keeping the exact pixels.
+        Image.fromarray(np.ascontiguousarray(img)).save(buf, format="PNG", compress_level=1)
         raw = buf.getvalue()
         data = NSData.dataWithBytes_length_(raw, len(raw))
 
@@ -148,6 +150,61 @@ class TesseractOCR:
             out.append(OcrLine(text, (x0, y0, x1, y1), conf))
         out.sort(key=lambda l: (l.box[1], l.box[0]))
         return out
+
+
+class TesseractCliOCR:
+    """Optional Tesseract fallback without requiring the pytesseract package."""
+    name = "tesseract-cli"
+
+    def __init__(self, page_segmentation: int | None = None):
+        self.page_segmentation = page_segmentation
+
+    def recognize(self, img: np.ndarray) -> list[OcrLine]:
+        import csv
+        import io
+        import shutil
+        import subprocess
+
+        executable = shutil.which("tesseract")
+        if not executable or not img.size:
+            return []
+        buf = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(img)).save(buf, format="PNG")
+        try:
+            mode = ["--psm", str(self.page_segmentation)] if self.page_segmentation is not None else []
+            result = subprocess.run([executable, "stdin", "stdout", "-l", "eng", *mode, "tsv"],
+                                    input=buf.getvalue(), capture_output=True, timeout=15, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        lines: dict[tuple[str, ...], list[dict[str, str]]] = {}
+        # Tesseract emits literal quotes in TSV text, with no CSV escaping.
+        # Interpreting a recognized quote as a field delimiter swallows
+        # subsequent OCR lines into that word, including real dialogue replies.
+        for row in csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")),
+                                  delimiter="\t", quoting=csv.QUOTE_NONE):
+            if (row.get("text") or "").strip():
+                lines.setdefault(tuple(row.get(k, "") for k in ("block_num", "par_num", "line_num")), []).append(row)
+        output = []
+        for rows in lines.values():
+            try:
+                groups: list[list[dict[str, str]]] = []
+                right = 0
+                for row in rows:
+                    left, height = int(row["left"]), int(row["height"])
+                    if not groups or left - right > max(24, height * 3):
+                        groups.append([])
+                    groups[-1].append(row)
+                    right = left + int(row["width"])
+                for group in groups:
+                    x0 = min(int(r["left"]) for r in group)
+                    y0 = min(int(r["top"]) for r in group)
+                    x1 = max(int(r["left"]) + int(r["width"]) for r in group)
+                    y1 = max(int(r["top"]) + int(r["height"]) for r in group)
+                    confidence = sum(max(0.0, float(r["conf"])) for r in group) / len(group) / 100
+                    output.append(OcrLine(" ".join(r["text"] for r in group), (x0, y0, x1, y1), confidence))
+            except (KeyError, ValueError):
+                continue
+        return sorted(output, key=lambda line: (line.box[1], line.box[0]))
 
 
 # ---------------------------------------------------------------- templates

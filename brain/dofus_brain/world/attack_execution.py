@@ -7,6 +7,82 @@ from typing import Any
 
 from ..managed_transport import ManagedTransport
 from .state import WorldState
+from ..game.grid import Grid
+
+
+def player_obscures_cell(state: WorldState, target_cell: int, *, aim_above: bool = False) -> bool:
+    """Detect when a player sprite can intercept a click aimed at a cell.
+
+    Cells provide anchors, not sprite hitboxes. A player in front of a
+    near-aligned target can cover its click point.
+    """
+    grid = Grid()
+    try:
+        target_row, target_col = grid.rc(int(target_cell))
+    except (TypeError, ValueError):
+        return True
+    target_x = target_col * 2 + target_row % 2
+    cells = [state.character.get("cell")]
+    cells.extend(actor.cell for actor in state.actors.values() if actor.kind == "player" and actor.alive)
+    for cell in cells:
+        if cell is None:
+            continue
+        try:
+            row, col = grid.rc(int(cell))
+        except (TypeError, ValueError):
+            continue
+        # A sprite click is raised half a cell, so the adjacent row behind
+        # the target can also intercept it.
+        if -int(aim_above) <= row - target_row <= 4 and abs((2 * col + row % 2) - target_x) <= 1:
+            return True
+    return False
+
+
+def player_obscures_screen_point(state: WorldState, grid: Grid, point: tuple[float, float]) -> bool:
+    """Check raised sprite targets against projected player bodies, including mounts."""
+    cells = {state.character.get("cell"), *(actor.cell for actor in state.actors.values()
+                                               if actor.kind == "player" and actor.alive)}
+    for cell in cells:
+        if type(cell) is not int or not 0 <= cell < grid.n_cells:
+            continue
+        x, y = grid.center(cell)
+        if abs(point[0] - x) <= .6 * grid.cw and -.25 * grid.ch <= y - point[1] <= 5 * grid.ch:
+            return True
+    return False
+
+
+def uncover_cell_step(state: WorldState, target_cell: int, *, excluded: set[int] | None = None,
+                      transitions: frozenset[int] = frozenset(), aim_above: bool = False,
+                      obscures=None) -> int | None:
+    """Choose a nearby reachable cell that uncovers the target."""
+    own = state.character.get("cell")
+    if obscures is None:
+        def obscures(current):
+            return player_obscures_cell(current, target_cell, aim_above=aim_above)
+    if not isinstance(own, int) or not obscures(state):
+        return None
+    grid = Grid()
+    occupied = {target_cell, *(actor.cell for actor in state.actors.values() if actor.alive and actor.cell is not None)}
+    edges = {cell for direction in ("left", "right", "top", "bottom") for cell in grid.edge_cells(direction)}
+    blocked = {cell for cell, info in state.cells.items() if info.movable is not True or info.obstacle}
+    blocked.update(edges | transitions)
+    blocked.update(item.cell for item in state.interactives.values() if item.cell is not None)
+    reachable = grid.reachable(own, 3, blocked | (set(range(560)) - state.cells.keys()), occupied)
+    candidates = sorted((cell for cell in state.cells if 0 < grid.distance(own, cell) <= 3),
+                        key=lambda cell: (grid.distance(own, cell), cell))
+    for cell in candidates:
+        if cell not in reachable or cell in (excluded or ()) or player_obscures_cell(state, cell):
+            continue
+        other = WorldState(character={**state.character, "cell": cell}, actors={
+            ident: actor for ident, actor in state.actors.items()
+            if ident != state.character.get("entity_id")})
+        if not obscures(other):
+            return cell
+    return None
+
+
+pack_obscured_by_player = player_obscures_cell
+uncover_pack_step = uncover_cell_step
 
 
 @dataclass
@@ -39,14 +115,13 @@ class AttackExecutor:
     def fight_readiness(state: WorldState) -> tuple[bool, str]:
         """Return whether it is safe to initiate the next fight.
 
-        Health must come from the current protocol snapshot.  We deliberately
-        do not estimate recovery from time elapsed or pixels: if the server
-        does not currently say the character is at full health, a new fight is
-        refused and the caller must wait (or explicitly use a validated item).
+        Full health must be confirmed before starting another fight. A missing
+        value is unknown, not confirmation that recovery has completed.
         """
         hp, hp_max = state.character.get("hp"), state.character.get("hp_max")
-        if not isinstance(hp, (int, float)) or not isinstance(hp_max, (int, float)) or hp_max <= 0:
-            return False, "character health is not protocol-confirmed; refusing to start a fight"
+        if (isinstance(hp, bool) or isinstance(hp_max, bool) or not isinstance(hp, (int, float))
+                or not isinstance(hp_max, (int, float)) or hp_max <= 0 or hp < 0 or hp > hp_max):
+            return False, "waiting for protocol-confirmed health before starting a fight"
         if hp < hp_max:
             return False, f"character is not at full health ({int(hp)}/{int(hp_max)}); wait for protocol-confirmed recovery before fighting"
         return True, "character health is protocol-confirmed at full"

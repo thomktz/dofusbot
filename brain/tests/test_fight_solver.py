@@ -65,6 +65,26 @@ def test_plates_attach_names_and_hp_on_fixture(meta, load_fixture):
     assert by_cell[301].name == "Tofu" and by_cell[301].hp_max == 30
 
 
+def test_enemy_range_threat_includes_delayed_single_tick_damage():
+    from dofus_brain.skills.fight import _model_live_offensive_spell, monster_attack_models
+    from dofus_brain.skills.threat import MonsterBook, ThreatMap
+
+    details = {"name": "Curse", "ap_cost": 3, "min_range": 1, "range": 6,
+               "effects": [{"action_id": 100, "min": 12, "max": 0, "target_mask": "a,A",
+                            "duration": 1, "triggers": "TB", "delay": 0,
+                            "zone": {"shape": 80, "param1": 1, "param2": 0}}]}
+    assert _model_live_offensive_spell(details, "1") is None
+    model, = monster_attack_models((details,))
+    assert model.targeting.max_range == 6
+    origin, victim = cell_at_uv(8, 8), cell_at_uv(12, 8)
+    enemy = Fighter("enemy", "Skeleton", "enemy", False, origin, 100, 100, 3, 0,
+                    characteristics={"monster_id": 11, "strength": 150})
+    player = Fighter("self", "Player", "ally", True, victim, 100, 100, 6, 3)
+    book = MonsterBook(attack_models=lambda *_: (model,))
+    danger = ThreatMap.build(G, [enemy], set(), {origin}, book, [victim], player=player)
+    assert danger[victim] == pytest.approx(30)
+
+
 def test_solver_casts_from_place_when_in_range():
     me, e = cell_at_uv(10, 0), cell_at_uv(13, 0)
     st = fight_state(me, [("Bouftou", e, 50)])
@@ -93,13 +113,22 @@ def test_solver_prefers_kill_and_respects_los():
     assert plan2.casts[0].target_cell == strong
 
 
-def test_solver_ranged_kites_after_casting():
+def test_solver_does_not_plan_an_unverified_escape_from_tackle():
     me, e = cell_at_uv(10, 0), cell_at_uv(11, 0)
     st = fight_state(me, [("Bouftou", e, 100)])
     plan = FightSolver(G, [BOW], "ranged", keep_distance=4).plan(st.fight, pa=3, pm=3)
     assert plan.casts
     end = plan.move_after if plan.move_after is not None else (plan.move_to or me)
-    assert G.distance(end, e) > 1
+    assert end == me
+
+
+def test_solver_ranged_kites_after_casting_when_not_tackled():
+    me, e = cell_at_uv(10, 0), cell_at_uv(12, 0)
+    st = fight_state(me, [("Bouftou", e, 100)])
+    plan = FightSolver(G, [BOW], "ranged", keep_distance=4).plan(st.fight, pa=3, pm=3)
+    assert plan.casts
+    end = plan.move_after if plan.move_after is not None else (plan.move_to or me)
+    assert G.distance(end, e) > 2
 
 
 def test_solver_on_fixture(meta, load_fixture):
@@ -156,7 +185,7 @@ def test_turn_skill_refused_cast_tries_next_target():
     sk.on_result(StepResult(sk.step(st, ctx()), True, "verified"), st)
     s = sk.step(st, ctx())
     first = s.action["cell"]
-    sk.on_result(StepResult(s, False, "timeout"), st)  # PA unchanged: refused
+    sk.on_result(StepResult(s, False, "refused"), st)
     sk.on_result(StepResult(sk.step(st, ctx()), True, "verified"), st)
     s2 = sk.step(st, ctx())
     assert s2.action["kind"] == "click" and s2.action["cell"] != first

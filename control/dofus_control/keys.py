@@ -48,6 +48,7 @@ NAMED_KEYS: dict[str, int] = {
     "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
     "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
     "keypadenter": 76,
+    "ansi-minus": 27, "ansi-equals": 24,
 }
 
 # CGEventFlags (CGEventTypes.h)
@@ -68,7 +69,11 @@ MODIFIER_ALIASES = {
 #: Canonical press order for modifiers.
 MODIFIER_ORDER = ("ctrl", "alt", "shift", "cmd")
 
-KEYCODE_K = 40  # same physical key on US and AZERTY
+# F8 is deliberately a single, layout-independent emergency key.  It is not
+# emitted by the bot (unlike Escape, which is a normal Dofus UI action), and
+# it works the same on AZERTY and QWERTY keyboards.  macOS users with media
+# keys may need the normal function-key mode enabled, or Fn+F8.
+KEYCODE_K = 100
 
 _SHIFTED_US = {
     "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8",
@@ -183,9 +188,15 @@ def modifier_flags(mods) -> int:
 
 
 def is_kill_hotkey(keycode: int, flags: int) -> bool:
-    """ctrl+alt+cmd+K (shift allowed or not)."""
-    need = FLAG_CTRL | FLAG_ALT | FLAG_CMD
-    return int(keycode) == KEYCODE_K and (int(flags) & need) == need
+    """F8, with no command/control/option modifier held.
+
+    A normal key is intentional: dashboard use must never accidentally trip
+    the controller merely because the pointer is in a browser corner.  Escape
+    cannot be used because Dofus actions legitimately send Escape to dismiss
+    a dialogue/result panel.
+    """
+    forbidden = FLAG_CTRL | FLAG_ALT | FLAG_CMD
+    return int(keycode) == KEYCODE_K and not (int(flags) & forbidden)
 
 
 def utf16_len(text: str) -> int:

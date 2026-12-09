@@ -9,20 +9,25 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-# The passive packet listener may require macOS administrator approval, but
-# Dofus, Frida and the local Zaap service must run in the logged-in desktop
-# session.  Root does not fix Frida's separate macOS task-port authorization
-# requirement, and a root-run dashboard leaves credentials/captures owned by
-# root.  Keep the application user-owned; the capture path escalates only the
-# one tcpdump operation when it is explicitly started.
-# Re-exec as the invoking user before starting either the backend or Vite.
+# A previously interrupted sudo run can orphan tcpdump.  Two tcpdump writers
+# aimed at the same live PCAP interleave records, which makes the passive
+# decoder miss otherwise-valid dialogue and fight events.  This launcher owns
+# every project live capture, so clear stale listeners before making a new
+# backend/listener pair.  Do not touch unrelated tcpdump processes.
+stale_capture_pids="$({ ps -axo pid=,command= 2>/dev/null || true; } | awk '/tcpdump/ && /dofus-agent.*live\.pcap/ {print $1}')"
+if [[ -n "$stale_capture_pids" ]]; then
+  echo "stopping stale Dofus packet listener(s): $stale_capture_pids"
+  kill $stale_capture_pids 2>/dev/null || true
+  sleep 0.2
+fi
+
+# Native direct mode intentionally supports a root launch.  This is the
+# original capture/launcher arrangement: the backend and the Dofus process
+# share the same privilege level, so macOS does not turn a `sudo ./run.sh`
+# invocation back into a user-owned Frida process.  It is opt-in at invocation
+# time; normal `./run.sh` remains a normal-user launch.
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-    echo "run.sh: dashboard/game services run as $SUDO_USER (not root); macOS will request capture permission only if needed."
-    exec /usr/bin/sudo -H -u "$SUDO_USER" "$0" "$@"
-  fi
-  echo "Do not run this app as root. Run ./run.sh from your logged-in macOS account." >&2
-  exit 1
+  echo "run.sh: retaining root launch (native direct Dofus mode; no user demotion)"
 fi
 
 if [[ -f .venv/bin/activate ]]; then
@@ -33,6 +38,12 @@ else
   exit 1
 fi
 [[ -d webapp/node_modules ]] || (cd webapp && npm install)
+
+# The game and backend inherit this output stream. Keep it out of Terminal's
+# potentially unbounded scrollback; retain a bounded diagnostic log instead.
+log_dir="$ROOT/brain/data/logs"
+echo "App output: $log_dir/launcher.log (rotated, max 50 MiB)"
+exec > >(python "$ROOT/control/scripts/bounded_log.py" "$log_dir") 2>&1
 
 # Homebrew node may lose a dylib after a dependency upgrade (e.g. libllhttp.9.3). Then put
 # a compatible lib under .tools/libshim/ and run vite with node directly: npm's
@@ -81,10 +92,12 @@ trap cleanup INT TERM EXIT
 # The local model service is a normal-user process, exactly like Dofus.  The
 # bundled binary is intentionally not assumed to be on PATH.  Start it only
 # when the configured loopback endpoint is absent; Ollama loads qwen3.5:4b on
-# demand, so this itself does not consume the model's ~5 GB.
+# demand, so this itself does not consume the model's ~5 GB.  A single
+# inference worker prevents a second KV cache from exhausting unified memory.
 OLLAMA_BIN="$ROOT/.tools/ollama/ollama"
+export OLLAMA_MAX_LOADED_MODELS="${OLLAMA_MAX_LOADED_MODELS:-1}"
+export OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-1}"
 if [[ " $* " != *" --mock "* ]] && [[ -x "$OLLAMA_BIN" ]] && ! curl -fsS --max-time 1 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-  export OLLAMA_MAX_LOADED_MODELS="${OLLAMA_MAX_LOADED_MODELS:-1}"
   "$OLLAMA_BIN" serve &
   pids+=($!)
   echo "started local Ollama service"
@@ -94,12 +107,35 @@ WS="ws://127.0.0.1:$PORT/ws"
 URL="http://localhost:$WEB_PORT"
 [[ "$PORT" == 8765 ]] || URL="$URL/?ws=$WS"
 
-python -m dofus_brain.server --port "$PORT" "$@" &
-pids+=($!)
+# Native macOS bridge failures can otherwise leave only "Segmentation fault"
+# in Terminal.  Keep Python's fault handler on so any future native crash
+# includes the Python thread that invoked it.
+export PYTHONFAULTHANDLER=1
+backend_restart_file="$ROOT/brain/config/.backend-restart-request"
+export DOFUS_BACKEND_RESTART_FILE="$backend_restart_file"
+rm -f "$backend_restart_file"
+python -X faulthandler -m dofus_brain.server --port "$PORT" "$@" &
+backend_pid=$!
+pids+=("$backend_pid")
 (cd webapp && exec "${VITE[@]}") &
-pids+=($!)
+vite_pid=$!
+pids+=("$vite_pid")
 
 echo "backend  $WS"
 echo "webapp   $URL"
 # bash 3.2 (macOS) has no `wait -n`: stop both as soon as either exits
-while kill -0 "${pids[0]}" 2>/dev/null && kill -0 "${pids[1]}" 2>/dev/null; do sleep 1; done
+while kill -0 "$vite_pid" 2>/dev/null; do
+  if ! kill -0 "$backend_pid" 2>/dev/null; then
+    if [[ -f "$backend_restart_file" ]]; then
+      rm -f "$backend_restart_file"
+      wait "$backend_pid" 2>/dev/null || true
+      echo "restarting backend after requested reload"
+      python -X faulthandler -m dofus_brain.server --port "$PORT" "$@" &
+      backend_pid=$!
+      pids+=("$backend_pid")
+    else
+      break
+    fi
+  fi
+  sleep 1
+done

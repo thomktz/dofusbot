@@ -8,6 +8,29 @@ from .roleplay_path import find_roleplay_path, roleplay_neighbours
 from .state import WorldState
 
 
+def transition_approach_path(state: WorldState, target: int, excluded: set[int]) -> list[int]:
+    """Find a visible-side walking approach to an unconfirmed transition."""
+    grid = Grid()
+    start = state.character.get("cell")
+    if type(start) is not int or not grid.is_valid(start) or not grid.is_valid(target) or not state.cells:
+        return []
+    blocked = {cell for cell in range(grid.n_cells)
+               if cell not in state.cells or state.cells[cell].movable is not True} | excluded
+    own_id = state.character.get("entity_id")
+    blocked |= {actor.cell for actor in state.actors.values()
+                if actor.id != own_id and actor.alive and actor.cell is not None}
+    row, col = grid.rc(target)
+    candidates = []
+    for cell in range(grid.n_cells):
+        ahead, lateral = grid.rc(cell)
+        if cell in blocked or not 3 <= ahead - row <= 5 or abs(lateral - col) > 2:
+            continue
+        path = grid.path(start, cell, blocked)
+        if path:
+            candidates.append((abs(ahead - row - 4), abs(lateral - col), len(path), path))
+    return min(candidates)[-1][1:] if candidates else []
+
+
 def plan_interactive(state: WorldState, element_id: int, exit_cells: Iterable[int] = (),
                      grid: Grid | None = None) -> dict[str, Any]:
     """Plan approach then use; it emits no movement or game request itself."""

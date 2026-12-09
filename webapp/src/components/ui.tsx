@@ -1,4 +1,14 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+
+export function monsterPortraitUrl(id: number) {
+  return `/assets/monsters/${id}.png?v=2`;
+}
+
+export function MonsterPortrait({ id }: { id?: number | null }) {
+  const [missing, setMissing] = useState<number | null>(null);
+  if (id == null || missing === id) return null;
+  return <img className="game-item-icon" src={monsterPortraitUrl(id)} alt="" loading="lazy" onError={() => setMissing(id)} />;
+}
 
 export function Panel(props: { title: string; right?: ReactNode; className?: string; children: ReactNode; testId?: string }) {
   return (

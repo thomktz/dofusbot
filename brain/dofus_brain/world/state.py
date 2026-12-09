@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Iterable
+from .obstacles import roleplay_blocked
 
 
 @dataclass
@@ -65,6 +66,8 @@ class WorldState:
     character: dict[str, Any] = field(default_factory=dict)
     inventory: dict[str, Any] = field(default_factory=dict)
     dialog: dict[str, Any] | None = None
+    craft: dict[str, Any] | None = None
+    market: dict[str, Any] | None = None
     spells: list[dict[str, Any]] = field(default_factory=list)
     shortcuts: list[dict[str, Any]] = field(default_factory=list)
     quests: dict[str, Any] = field(default_factory=dict)
@@ -99,17 +102,59 @@ class WorldState:
         state.character = dict(result.get("character") or {})
         state.inventory = dict(result.get("inventory") or {})
         state.dialog = dict(result["dialog"]) if isinstance(result.get("dialog"), dict) else None
+        state.craft = dict(result["craft"]) if isinstance(result.get("craft"), dict) else None
+        state.market = dict(result["market"]) if isinstance(result.get("market"), dict) else None
         state.spells = [dict(spell) for spell in result.get("spells", ())]
         state.shortcuts = [dict(shortcut) for shortcut in result.get("shortcuts", ())]
         state.quests = dict(result.get("quests") or {})
+        # A fresh passive capture may end between combat events. The retained
+        # fight snapshot is still authoritative for the present phase and
+        # must not be represented as out-of-fight until another packet arrives.
+        if fight_active:
+            phase = str(fight_snapshot.get("phase") or "")
+            if phase in {"placement", "turn", "turn_end", "ended"}:
+                state.fight_phase = phase
+            state.fight_turn = fight_snapshot.get("turn")
+            snapshot_actor_id = fight_snapshot.get("actor_id")
+            if snapshot_actor_id is not None:
+                state.fight_actor_id = int(snapshot_actor_id)
         terrain = result.get("terrain") or {}
-        blocked = set(terrain.get("blocked", ())) | set(terrain.get("holes", ()))
-        red = set(terrain.get("red", ()))
-        blue = set(terrain.get("blue", ()))
-        for cell_id, cell in state.cells.items():
-            cell.obstacle = cell_id in blocked
-            cell.movable = None if cell_id in terrain.get("holes", ()) else cell_id not in blocked
-            cell.start_team = "red" if cell_id in red else "blue" if cell_id in blue else None
+        # A role-play packet identifies the map and actors, not its geometry.
+        # Never turn a missing/mismatched terrain asset into an all-walkable
+        # 560-cell board: that is fabricated pathing data and made the
+        # dashboard display a convincingly wrong map after login.
+        terrain_map_id = terrain.get("map_id")
+        terrain_known = (
+            terrain_map_id is not None
+            and state.map_id is not None
+            and int(terrain_map_id) == int(state.map_id)
+            and isinstance(terrain.get("walkable_cells"), list)
+        )
+        if terrain_known:
+            # Static Unity cells describe the fight layout; the protocol then
+            # overlays doors/walls that open or close during the encounter.
+            # Keep combat and exploration obstacle streams scoped separately.
+            if fight_active:
+                if "dynamic_blocked" in fight_snapshot:
+                    dynamic_blocked = set(fight_snapshot["dynamic_blocked"])
+                else:
+                    latest = next((event for event in reversed(result.get("fight_events") or ())
+                                   if event.get("kind") == "obstacle_update"), {})
+                    dynamic_blocked = {obstacle["cell"] for obstacle in latest.get("obstacles", ())
+                                       if obstacle.get("closed") is True and isinstance(obstacle.get("cell"), int)}
+            else:
+                dynamic_blocked = roleplay_blocked(result)
+            blocked = set(terrain.get("blocked", ())) | set(terrain.get("holes", ())) | dynamic_blocked
+            walkable = {int(cell) for cell in terrain["walkable_cells"] if isinstance(cell, int) and 0 <= cell < 560}
+            blocked.update(set(state.cells) - walkable)
+            los_blocked = set(terrain.get("los_blocked", ()))
+            red = set(terrain.get("red", ()))
+            blue = set(terrain.get("blue", ()))
+            for cell_id, cell in state.cells.items():
+                cell.obstacle = cell_id in blocked
+                cell.movable = None if cell_id in terrain.get("holes", ()) else cell_id not in blocked
+                cell.line_of_sight = cell_id not in los_blocked
+                cell.start_team = "red" if cell_id in red else "blue" if cell_id in blue else None
 
         for group in (() if fight_active else result.get("groups", ())):
             members = group.get("members", [])
@@ -133,6 +178,8 @@ class WorldState:
             default=-1,
         )
         for event in map_events:
+            if int(event.get("offset", -1)) < latest_snapshot_offset:
+                continue
             if event.get("kind") == "map_snapshot":
                 # MapComplementaryInformation is authoritative for a new
                 # role-play map. Negative role-play IDs are reused between
@@ -169,6 +216,7 @@ class WorldState:
                 state.apply_event(event)
             elif event.get("kind") == "element_removed":
                 state.interactives.pop(int(event["element_id"]), None)
+                state.actors.pop(int(event["element_id"]), None)
                 state.apply_event(event)
             elif event.get("kind") in {"interactive_used", "interactive_ended", "interactive_error",
                                         "interactive_update", "stated_update"}:
@@ -178,19 +226,48 @@ class WorldState:
                 state.apply_event(event)
         fight_events = result.get("fight_events", ())
         if fight_active:
+            # The capture spans several fights. Replaying an older fight's
+            # deaths, positions, or result into today's snapshot corrupts
+            # reused fighter IDs and can stop the current turn. Retain only
+            # events after the last completed fight.
+            last_result = max((index for index, event in enumerate(fight_events)
+                               if event.get("kind") == "fight_result"), default=-1)
+            fight_events = fight_events[last_result + 1:]
+            # Team numbers are protocol identifiers, not the stable
+            # ally/enemy labels our planners use.  In the current client a
+            # solo player is team 1 and monsters are team 5; hard-coding
+            # ``team == 1`` as enemy inverted a live fight.  Establish the
+            # player's actual team from the snapshot, then classify everyone
+            # relative to it.  Retain the old id/team fallback only for old
+            # captures that do not expose the player's entity id.
+            own_id_raw = state.character.get("entity_id")
+            own_id = int(own_id_raw) if own_id_raw is not None else None
+            own_team = next((fighter.get("team") for fighter in fight_snapshot.get("fighters", ())
+                             if own_id is not None and fighter.get("id") is not None
+                             and int(fighter["id"]) == own_id), None)
             for fighter in fight_snapshot.get("fighters", ()):
                 actor_id = fighter.get("id")
                 if actor_id is None:
                     continue
-                is_enemy = int(actor_id) < 0 or fighter.get("team") == 1
-                state.actors[int(actor_id)] = Actor(
-                    int(actor_id), "monster" if is_enemy else "player",
+                actor_id = int(actor_id)
+                if own_id is not None and own_team is not None:
+                    is_enemy = actor_id != own_id and fighter.get("team") != own_team
+                else:
+                    is_enemy = actor_id < 0 or fighter.get("team") == 1
+                state.actors[actor_id] = Actor(
+                    actor_id, "monster" if is_enemy else "player",
                     fighter.get("name"), fighter.get("cell"), state.map_id,
                     team=fighter.get("team"), level=fighter.get("level"),
                     metadata={k: fighter[k] for k in ("monster_id", "grade", "hp", "hp_max", "pa", "pm") if k in fighter},
                     alive=fighter.get("alive", True))
             for event in fight_events:
-                state.apply_event(event)
+                if event.get("kind") == "obstacle_update":
+                    # The snapshot already contains the latest complete list,
+                    # combined with static terrain above. Replaying older lists
+                    # as deltas would restore obsolete blockers or clear walls.
+                    state.events.append(dict(event))
+                else:
+                    state.apply_event(event)
         return state
 
     def apply_event(self, event: dict[str, Any]) -> None:
@@ -204,7 +281,49 @@ class WorldState:
             self.movement_paths.append({"actor_id": int(actor_id), "cells": list(path), "turn": event.get("turn")})
         kind = event.get("kind")
         if kind == "fighter_show":
-            self.fight_phase = "placement"
+            if self.fight_phase in {"out_of_fight", "ended"}:
+                self.fight_phase = "placement"
+        elif kind == "fighter_synchronize":
+            incoming = {int(item["id"]): item for item in event.get("fighters", ())
+                        if item.get("id") is not None}
+            if incoming:
+                # Synchronize replaces the active context. Do not leave dead
+                # or previously summoned fighters occupying a cell forever.
+                old = self.actors
+                self.actors = {}
+                for actor_id, item in incoming.items():
+                    previous = old.get(actor_id)
+                    self.actors[actor_id] = Actor(
+                        actor_id, previous.kind if previous else "unknown",
+                        item.get("name") or (previous.name if previous else None),
+                        item.get("cell", previous.cell if previous else None), self.map_id,
+                        team=item.get("team", previous.team if previous else None),
+                        level=item.get("level", previous.level if previous else None),
+                        metadata={**(previous.metadata if previous else {}),
+                                  **{k: item[k] for k in ("monster_id", "grade", "hp", "hp_max", "pa", "pm") if k in item}}, alive=True)
+        elif kind == "fighter_refresh":
+            item = event.get("fighter") or {}
+            if item.get("id") is not None:
+                actor = self.actors.setdefault(int(item["id"]), Actor(int(item["id"]), "unknown"))
+                actor.cell = item.get("cell", actor.cell)
+                actor.team = item.get("team", actor.team)
+                actor.name = item.get("name", actor.name)
+                actor.metadata.update({k: item[k] for k in ("monster_id", "grade", "hp", "hp_max", "pa", "pm") if k in item})
+                actor.alive = True
+        elif kind == "fighter_dispositions":
+            for disposition in event.get("dispositions", ()):
+                if disposition.get("actor_id") is not None:
+                    actor = self.actors.setdefault(int(disposition["actor_id"]), Actor(int(disposition["actor_id"]), "unknown"))
+                    actor.cell = disposition.get("cell", actor.cell)
+        elif kind == "fighter_remove":
+            for removed in event.get("actor_ids", ()):
+                self.actors.pop(int(removed), None)
+        elif kind == "obstacle_update":
+            for obstacle in event.get("obstacles", ()):
+                cell = obstacle.get("cell")
+                if cell is not None and int(cell) in self.cells:
+                    self.cells[int(cell)].obstacle = bool(obstacle.get("closed"))
+                    self.cells[int(cell)].movable = not bool(obstacle.get("closed"))
         elif kind == "placement_possible":
             cells = event.get("cells") or event.get("legal_cells") or []
             self.legal_placement_cells = {int(c) for c in cells if 0 <= int(c) < 560}
@@ -221,7 +340,7 @@ class WorldState:
         elif kind == "turn_end":
             self.fight_phase = "turn_end"
             self.fight_actor_id = actor_id or self.fight_actor_id
-        elif kind in {"spell_cast", "movement", "action_effect", "points_change", "hp_loss", "slide"}:
+        elif kind in {"spell_cast", "movement", "action_effect", "points_change", "hp_loss", "slide", "teleport"}:
             # A protocol effect is an acknowledgement of the currently
             # executing action; do not leave the planner believing it is
             # still pending once the server has answered.
@@ -234,6 +353,10 @@ class WorldState:
         if event.get("kind") == "death" and event.get("dead_id") is not None:
             actor = self.actors.setdefault(int(event["dead_id"]), Actor(int(event["dead_id"]), "unknown"))
             actor.alive = False
+        if kind in {"slide", "teleport"} and event.get("target_id") is not None and event.get("end_cell") is not None:
+            actor = self.actors.get(int(event["target_id"]))
+            if actor is not None:
+                actor.cell = int(event["end_cell"])
         if event.get("kind") == "fighter_show" and actor_id is not None:
             actor = self.actors.setdefault(int(actor_id), Actor(int(actor_id), "unknown"))
             actor.cell = event.get("cell", actor.cell)
@@ -333,6 +456,8 @@ class WorldState:
             "spells": self._agent_spells(),
             "quests": self._agent_quests(),
             "dialog": self._agent_dialog(),
+            "craft": self.craft,
+            "auction": self.market,
             "affordances": self.affordances(),
             "fight": {"phase": self.fight_phase, "turn": self.fight_turn,
                       "actor_id": self.fight_actor_id,
@@ -409,6 +534,7 @@ class WorldState:
         stages = self.dialog.get("stages") or [self.dialog]
         def view(stage: dict[str, Any]) -> dict[str, Any]:
             return {"message_id": stage.get("message_id"), "text": stage.get("text"),
+                    "replies_decoded": stage.get("replies_decoded") is True,
                     "options": [{"reply_id": option.get("reply_id"), "text": option.get("text")}
                                 for option in stage.get("options", ())]}
         return {"npc": self.dialog.get("npc_name"), "npc_id": self.dialog.get("npc_id"),
@@ -423,6 +549,7 @@ class WorldState:
             "character": self.character,
             "inventory": self.inventory,
             "dialog": self.dialog,
+            "market": self.market,
             "spells": self.spells,
             "shortcuts": self.shortcuts,
             "quests": self.quests,

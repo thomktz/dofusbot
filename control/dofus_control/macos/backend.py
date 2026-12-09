@@ -17,6 +17,7 @@ class MacBackend:
     def __init__(self) -> None:
         self._displays_cache: list[DisplayInfo] | None = None
         self._tap: events.HotkeyTap | None = None
+        self._click_tap: events.LeftClickTap | None = None
 
     # -- permissions --------------------------------------------------------
     def permissions(self) -> PermissionStatus:
@@ -117,7 +118,19 @@ class MacBackend:
         self._tap = tap
         return tap.stop
 
+    def start_left_click_listener(self, on_click: Callable[[float, float], None]) -> Callable[[], None] | None:
+        tap = events.LeftClickTap(on_click)
+        if not tap.start():
+            log.warning("calibration click tap unavailable: %s", tap.error)
+            tap.stop()
+            return None
+        self._click_tap = tap
+        return tap.stop
+
     def close(self) -> None:
         if self._tap is not None:
             self._tap.stop()
             self._tap = None
+        if self._click_tap is not None:
+            self._click_tap.stop()
+            self._click_tap = None

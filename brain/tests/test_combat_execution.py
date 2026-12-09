@@ -36,3 +36,16 @@ def test_end_turn_waits_for_new_turn_end_and_serializes_actions():
 def test_combat_actions_refuse_non_turn_state():
     with pytest.raises(ValueError, match="current player turn"):
         CombatExecutor().end_turn(state(phase="placement"), Transport())  # type: ignore[arg-type]
+
+
+def test_auto_fight_status_exposes_and_clears_the_provisional_plan():
+    from dofus_brain.server import NativeAutoFight
+
+    fight = NativeAutoFight(enabled=True, status="waiting", detail="waiting for Dofus to confirm movement")
+    fight.plan = ["Move to cell 123", "Cast Pression on Tofu (cell 124)", "End turn"]
+    fight.points = {"pa": 6, "pm": 3}
+    assert fight.payload()["plan"][0] == "Move to cell 123"
+    assert fight.payload()["points"] == {"pa": 6, "pm": 3}
+    fight.clear_plan()
+    assert fight.payload()["plan"] == []
+    assert fight.payload()["points"] is None

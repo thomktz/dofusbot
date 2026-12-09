@@ -8,12 +8,15 @@ from __future__ import annotations
 import abc
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .images import ImageInput
 from .jsonparse import JSONParseError, extract_json
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -75,6 +78,10 @@ class LLMClient(abc.ABC):
     async def _chat(self, messages: list[dict], images: list[ImageInput], json_mode: bool,
                     schema: dict | None, max_tokens: int | None) -> LLMResponse: ...
 
+    async def supports_vision(self) -> bool:
+        """Whether this configured backend can accept image input."""
+        return False
+
     async def chat(self, prompt: str, images: list[ImageInput] | None = None, system: str | None = None,
                    json_mode: bool = False, schema: dict | None = None, max_tokens: int | None = None) -> LLMResponse:
         messages = []
@@ -120,6 +127,8 @@ class LLMClient(abc.ABC):
                 return resp
             except (JSONParseError, ValueError, KeyError, TypeError) as e:
                 last_err = e
+                log.warning("invalid %s JSON attempt %s: %s; finish=%s; response=%r",
+                            self.backend, attempt, e, (resp.raw or {}).get("done_reason"), resp.text[:300])
                 full = (prompt + "\n\nTa réponse précédente était invalide (" + str(e)[:200]
                         + "). Réponds UNIQUEMENT avec un objet JSON valide."
                         + ("\nSchéma: " + json.dumps(schema, ensure_ascii=False) if schema else ""))

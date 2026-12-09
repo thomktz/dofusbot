@@ -7,7 +7,7 @@ from dofus_brain.game.state import GameState, MapInfo
 from dofus_brain.mock_render import Renderer
 from dofus_brain.ocr import TemplateOCR, draw_tracked_text, synthetic_font
 from dofus_brain.perception.entities import Plate
-from dofus_brain.perception.npc_menu import MenuOption, NpcMenuReader
+from dofus_brain.perception.npc_menu import MenuOption, NpcMenuReader, named_talk_option
 from dofus_brain.planner import PlanContext, StepResult
 from dofus_brain.skills.quest import TalkSkill
 
@@ -54,6 +54,15 @@ def test_reader_no_menu(meta, reader):
                                        ("Acheter", False), ("Vendre", False)])
 def test_is_talk(text, talk):
     assert MenuOption(text, 0, 0).is_talk is talk
+
+
+def test_native_talk_requires_the_named_menu_and_a_unique_talk_row():
+    title = MenuOption("TEK ABIR", 347, 460)
+    trade = MenuOption("Acheter/Vendre", 348, 478)
+    talk = MenuOption("Parler", 323, 496)
+    assert named_talk_option([title, trade, talk], "Tek Abir") == talk
+    assert named_talk_option([title, trade, talk], "Other NPC") is None
+    assert named_talk_option([title, trade, talk, MenuOption("Parler", 350, 520)], "Tek Abir") is None
 
 
 def ctx():
