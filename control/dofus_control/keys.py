@@ -59,15 +59,15 @@ FLAG_CMD = 0x00100000
 FLAG_FN = 0x00800000
 
 MODIFIER_FLAGS: dict[str, int] = {
-    "shift": FLAG_SHIFT, "ctrl": FLAG_CTRL, "alt": FLAG_ALT, "cmd": FLAG_CMD,
+    "shift": FLAG_SHIFT, "ctrl": FLAG_CTRL, "alt": FLAG_ALT, "cmd": FLAG_CMD, "fn": FLAG_FN,
 }
-MODIFIER_KEYCODES: dict[str, int] = {"cmd": 55, "shift": 56, "alt": 58, "ctrl": 59}
+MODIFIER_KEYCODES: dict[str, int] = {"cmd": 55, "shift": 56, "alt": 58, "ctrl": 59, "fn": 63}
 MODIFIER_ALIASES = {
     "command": "cmd", "meta": "cmd", "super": "cmd",
     "control": "ctrl", "option": "alt", "opt": "alt",
 }
 #: Canonical press order for modifiers.
-MODIFIER_ORDER = ("ctrl", "alt", "shift", "cmd")
+MODIFIER_ORDER = ("ctrl", "alt", "shift", "cmd", "fn")
 
 # F8 is deliberately a single, layout-independent emergency key.  It is not
 # emitted by the bot (unlike Escape, which is a normal Dofus UI action), and
@@ -175,7 +175,7 @@ def normalize_modifiers(mods) -> tuple[str, ...]:
             raise InvalidAction(f"invalid modifier {m!r}")
         m2 = MODIFIER_ALIASES.get(m.lower(), m.lower())
         if m2 not in MODIFIER_FLAGS:
-            raise InvalidAction(f"unknown modifier {m!r}; use cmd, ctrl, alt, shift")
+            raise InvalidAction(f"unknown modifier {m!r}; use cmd, ctrl, alt, shift, fn")
         out.add(m2)
     return tuple(m for m in MODIFIER_ORDER if m in out)
 

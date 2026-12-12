@@ -29,6 +29,97 @@ def _event(alias: str, payload: bytes) -> bytes:
     return b"\x0a" + _varint(len(name)) + name + b"\x12" + _varint(len(payload)) + payload
 
 
+def test_38_bank_fee_is_attached_to_the_storage_reply():
+    from dofus_brain.network_scan import NetworkDialog
+    from dofus_brain.network_scan_38 import _dialog_question
+
+    dialogue = NetworkDialog()
+    # Astrub bank, live capture. The second reply only asks for information.
+    packet = bytes.fromhex("0a09120318c40118e9f6030a0418eaf60310eef902")
+    _dialog_question(dialogue, packet, 6181983)
+    assert dialogue.message_id == 48366
+    assert dialogue.replies == [64361, 64362]
+    assert dialogue.stages[-1]["reply_kamas_costs"] == {"64361": 196}
+
+
+def test_38_otomai_keeps_legacy_sized_map_ids_in_live_transitions():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    ship = _event("jrj", _scalar(11, 26217472) + _scalar(15, 452))
+    disembark = _event("jrx", _scalar(1, 153090))
+    shore = _event("jrj", _scalar(11, 153090) + _scalar(15, 451))
+    assert scan_json(parse_streams(ship + disembark))["map_id"] is None
+    result = scan_json(parse_streams(ship + disembark + shore))
+    assert result["map_id"] == 153090
+    fight = _event("kdg", _scalar(6, 18)) + _event("jtr", _scalar(1, 153090))
+    assert scan_json(parse_streams(ship + disembark + shore + fight))["fight_map_id"] == 153090
+
+
+def test_38_bank_confirmation_tracks_bag_and_storage_in_incremental_snapshots():
+    from dofus_brain.network_scan import LiveFlowDecoder, scan_json
+
+    def captured(alias, body):
+        return _event(alias, bytes.fromhex(body))
+
+    map_event = _event("jrj", _scalar(11, 192415750) + _scalar(15, 23))
+    bag_item = "0a0f083f120b20e6fa1e28840130f135"
+    stream = map_event + captured("iuf", bag_item) + captured("khm", "08ffffffff07100f")
+    stream += captured("ivv", "0a0e083f120a20b7d2b501282d30f135")
+    decoder = LiveFlowDecoder()
+    before = decoder.decode(stream, b"", 0)
+    assert before.storage["kind"] == "bank"
+    assert before.storage["items_observed"]
+    assert before.storage["objects"][0]["quantity"] == 45
+
+    stream += captured("iwa", "0a0f083f120b20b7d2b50128b10130f135")
+    stream += captured("iuh", "08e6fa1e")
+    after = scan_json(decoder.decode(stream, b"", 0))
+    assert after["inventory"]["objects"] == []
+    assert after["storage"]["objects"][0]["quantity"] == 177
+    assert after["storage"]["last_item_offset"] > before.storage["last_item_offset"]
+    assert before.storage["objects"][0]["quantity"] == 45
+
+    stream += _event("ivd", _scalar(1, before.storage["objects"][0]["uid"]))
+    withdrawn = decoder.decode(stream, b"", 0)
+    assert withdrawn.storage["objects"] == []
+    assert withdrawn.storage["last_item_offset"] > after["storage"]["last_item_offset"]
+
+    stream += captured("kjl", "080b")
+    assert decoder.decode(stream, b"", 0).storage is None
+
+
+def test_38_workshop_open_matches_our_station_and_keeps_pods_across_bag_snapshots():
+    from dofus_brain.network_scan_38 import CurrentBuildState, parse_current_build
+
+    state = CurrentBuildState()
+    state.scan.map_id = 192940034
+    state.scan.character.entity_id = 123456789012
+    events = [(100, "iuz", _scalar(1, 1740) + _scalar(2, 4238)),
+              (200, "ixe", bytes.fromhex("08fbbe1f180f20012894b4e4f4cb03")),
+              (300, "iuf", b"")]
+    scan = parse_current_build(events + [(400, "kha", bytes.fromhex("1814"))], 500, 0, state=state)
+    assert scan.craft is None
+    scan = parse_current_build([(510, "kha", bytes.fromhex("180f"))], 520, 0, state=state)
+    assert scan.craft == {"active": True, "skill_id": 15, "opened_offset": 510}
+    assert (scan.inventory.weight, scan.inventory.weight_max) == (1740, 4238)
+    scan = parse_current_build([
+        (521, "kht", bytes.fromhex("0d00000000220d083f120920dbd11f280130e514")),
+        (522, "kht", bytes.fromhex("0d00000000220d083f120920d3af78280130a002")),
+    ], 529, 0, state=state)
+    assert scan.craft["ingredients"] == [{"gid": 2661, "quantity": 1}, {"gid": 288, "quantity": 1}]
+    assert scan.craft["ingredients_offset"] == 522
+    result = "12280a2612041015407d1204100940761205100240a60312080a040806100a406420d3d65828013088351802"
+    output = "0a2a083f122612041015407d1204100940761205100240a60312080a040806100a406420d3d6582801308835"
+    scan = parse_current_build([(523, "kgh", bytes.fromhex("10dbd11f")),
+                                (524, "ivh", bytes.fromhex(output)),
+                                (525, "kgr", bytes.fromhex(result))], 529, 0, state=state)
+    assert scan.craft["ingredients"] == [{"gid": 288, "quantity": 1}]
+    assert scan.craft["last_result"] == {"offset": 525, "item_id": 6792, "result_code": 2}
+    assert any(item["gid"] == 6792 for item in scan.inventory.objects)
+    scan = parse_current_build([(530, "jrx", _scalar(1, 191106052))], 540, 0, state=state)
+    assert scan.craft is None
+
+
 def test_38_login_map_and_quest_state_without_reusing_37_aliases():
     from dofus_brain.network_scan import parse_streams, scan_json
 
@@ -59,6 +150,7 @@ def test_38_login_map_and_quest_state_without_reusing_37_aliases():
     assert objective["completion"] == {"current": 2, "max": 5}
     finished = scan_json(parse_streams(stream + _event("idq", _scalar(2, 831))))
     assert finished["quests"]["active"] == []
+
     assert finished["quests"]["completed"] == [{"quest_id": 831}, {"quest_id": 896}]
     crossing = scan_json(parse_streams(stream + _event("jrx", _scalar(1, 88080660))))
     assert crossing["map_id"] is None and not crossing["interactives"]
@@ -73,6 +165,26 @@ def test_38_login_map_and_quest_state_without_reusing_37_aliases():
     level_up = _event("kvy", _scalar(2, 76))
     leveled = scan_json(parse_streams(stream + level_up))
     assert leveled["character"]["level"] == 76
+
+
+def test_38_profession_login_and_incremental_updates():
+    from dofus_brain.network_scan import LiveFlowDecoder
+
+    def login(ident):
+        identity = _scalar(1, ident) + _blob(2, _scalar(1, 75) + _blob(2, b"Test Cra"))
+        return _event("kxo", _blob(1, _blob(2, identity)))
+
+    smith = _blob(2, bytes.fromhex("080f100b18b91120e01230b410"))
+    mage = _blob(2, bytes.fromhex("0801102c2014"))
+    stream = login(12345) + _event("itb", smith + mage)
+    decoder = LiveFlowDecoder()
+    before = decoder.decode(stream, b"", 0)
+    assert [(j.job_id, j.level, j.xp, j.xp_floor, j.xp_next) for j in before.jobs] == [
+        (11, 15, 2233, 2100, 2400), (44, 1, 0, 0, 20)]
+    updated = _blob(2, _scalar(1, 15) + _scalar(2, 11) + _scalar(3, 2250) + _scalar(4, 2400) + _scalar(6, 2100))
+    after = decoder.decode(stream + _event("itb", updated), b"", 0)
+    assert [(j.job_id, j.xp) for j in after.jobs] == [(11, 2250), (44, 0)]
+    assert decoder.decode(stream + _event("itb", updated) + login(54321), b"", 0).jobs == []
 
 
 def test_38_inventory_updates_live_stack_quantities_and_pods():
@@ -93,6 +205,137 @@ def test_38_inventory_updates_live_stack_quantities_and_pods():
     assert {row["gid"]: row["quantity"] for row in inventory["objects"]} == {13294: 5, 678: 3}
     assert inventory["seen_gids"] == [678, 13294]
     assert (inventory["weight"], inventory["weight_max"], inventory["kamas"]) == (1852, 4111, 10)
+
+
+def test_38_bank_bulk_receipt_removes_bag_stacks_and_loads_bank_stacks():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    def item(uid, gid, count):
+        return _blob(1, _scalar(1, 63) + _blob(2, _scalar(4, uid) + _scalar(5, count) + _scalar(6, gid)))
+
+    stream = _event("jrj", _scalar(11, 192415750) + _scalar(15, 95))
+    items = item(11, 8746, 2) + item(12, 8748, 2)
+    stream += _event("iuf", items + item(13, 678, 5)) + _event("khm", _scalar(1, 2147483647) + _scalar(2, 15))
+    stream += _event("ivv", item(14, 2288, 12))
+    stream += _event("iwn", _blob(1, bytes([11, 12]))) + _event("iwt", items)
+
+    result = scan_json(parse_streams(stream))
+    assert {row["gid"]: row["quantity"] for row in result["inventory"]["objects"]} == {678: 5}
+    assert {row["gid"]: row["quantity"] for row in result["storage"]["objects"]} == {2288: 12, 8746: 2, 8748: 2}
+
+
+def test_38_combat_heal_reduces_damage_and_preserves_signed_fighter_ids():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    start = _event("jrj", _scalar(11, 88085510) + _scalar(15, 12)) + _event("kdg", _scalar(6, 18))
+    owner, companion = 12345, (1 << 64) - 1
+    heal = _event("jwy", _scalar(38, 3001) + _scalar(9, owner)
+                  + _blob(2, _scalar(1, companion) + _scalar(2, 102)))
+    scan = scan_json(parse_streams(start + heal))
+    event, = (event for event in scan["fight_events"] if event["kind"] == "hp_gain")
+    assert (event["source_id"], event["target_id"], event["hp_gain"]) == (owner, -1, 102)
+    roster = {"kind": "fighter_show", "actor_id": -1, "hp": 80, "hp_max": 220}
+    fight = _fight_snapshot([*scan["fight_events"][:-1], roster, event], [], [], None)
+    assert fight["fighters"][0]["hp"] == 182
+
+
+def test_38_movement_baseline_distinguishes_empty_capture_from_no_movement():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    start = _event("jrj", _scalar(11, 88085510) + _scalar(15, 12))
+    heartbeat = _event("ksp", _scalar(2, 1))
+    request = _event("jsr", _scalar(2, 64753668) + _blob(3, _varint(315) + _varint(368)))
+
+    def offset(client_stream):
+        return scan_json(parse_streams(start, client_stream))["movement_request_offset"]
+
+    assert offset(b"") is None
+    assert offset(heartbeat + request[:-1]) == -1
+    assert offset(heartbeat + request) >= len(heartbeat)
+    assert offset(heartbeat + request + heartbeat) == offset(heartbeat + request)
+
+
+def test_38_combat_teleports_update_the_fighter_cell_in_packet_order():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    start = _event("jrj", _scalar(11, 88085510) + _scalar(15, 12)) + _event("kdg", _scalar(6, 18))
+    owner, companion = 12345, (1 << 64) - 1
+    info = _blob(3, _blob(1, b"") + _scalar(2, owner) + _scalar(3, 76) + _scalar(4, 11))
+    info += _blob(5, _scalar(1, 1)) + _scalar(6, owner)
+    fighter = _scalar(1, companion) + _blob(2, _scalar(4, 315)) + _blob(3, _blob(2, info))
+    roster = _event("kaa", _blob(2, fighter))
+
+    def teleport(cell):
+        return _event("jwy", _scalar(38, 4) + _scalar(9, companion)
+                      + _blob(34, _scalar(1, companion) + _scalar(3, cell)))
+
+    scan = scan_json(parse_streams(start + roster + teleport(301) + teleport(274) + teleport(560)))
+    assert [(e["target_id"], e["end_cell"]) for e in scan["fight_events"] if e["kind"] == "teleport"] == [
+        (-1, 301), (-1, 274)]
+    assert scan["fight"]["fighters"][0]["cell"] == 274
+
+
+def test_38_challenge_selection_results_and_swaps_are_incremental():
+    from dofus_brain.network_scan import LiveFlowDecoder, parse_streams, scan_json
+
+    start = _event("jrj", _scalar(11, 88085510) + _scalar(15, 12)) + _event("kdg", _scalar(6, 18))
+    target = (1 << 64) - 1
+    places = (_scalar(1, 273) + _scalar(2, target) + _scalar(3, 301))
+    swap = _event("jwy", _scalar(38, 8) + _scalar(9, 12345) + _blob(10, places))
+    challenge = _scalar(1, 37) + _scalar(2, 2) + _scalar(4, 75) + _scalar(5, 75)
+    choose = _event("kyw", _blob(2, challenge) + _scalar(3, 15)) + _event("kys", _blob(1, challenge))
+    designation = _event("kze", _blob(1, challenge + _blob(3, _scalar(2, target) + _scalar(3, 301))))
+    death = _event("jwy", _scalar(38, 103) + _scalar(9, 12345) + _blob(6, _scalar(1, target)))
+    result = _event("kzl", _scalar(1, 37) + _scalar(2, 1))
+    stream = start + swap + choose + designation + death + result
+    decoder = LiveFlowDecoder()
+    before = scan_json(decoder.decode(start + swap + choose, b"", 3))
+    for stop in (len(stream) - 1, len(stream), len(start)):
+        payload = scan_json(decoder.decode(stream[:stop], b"", 4))
+        assert payload == scan_json(parse_streams(stream[:stop], b"", 4))
+    assert "success" not in before["fight"]["challenges"][0]
+    decoded = scan_json(decoder.decode(stream, b"", 4))
+    assert decoded["fight"]["challenges"] == [
+        {"id": 37, "state": 2, "drop_bonus": 75, "xp_bonus": 75,
+         "targets": [{"actor_id": -1, "cell": 301}], "success": True}]
+    assert next(event for event in decoded["fight_events"] if event["kind"] == "death")["dead_id"] == -1
+    assert decoded["fight_events"][1]["dispositions"] == [
+        {"actor_id": -1, "cell": 273}, {"actor_id": 12345, "cell": 301}]
+
+
+def test_38_companion_equipment_and_fighter_loadout_are_independent():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    own_id, companion_id = 12345, (1 << 64) - 1
+    identity = _scalar(1, own_id) + _blob(2, _scalar(1, 76) + _blob(2, b"Test Cra"))
+    login = _event("kxo", _blob(1, _blob(2, identity)))
+    bag = _event("iuf", _blob(1, _scalar(1, 63) + _blob(2, _scalar(4, 17) + _scalar(5, 1) + _scalar(6, 15018))))
+    equip = _event("iux", _scalar(2, 17) + _scalar(3, 28))
+    start = _event("kdg", _scalar(6, 18))
+    companion = _blob(1, b"") + _scalar(2, own_id) + _scalar(3, 76) + _scalar(4, 11)
+    info = _blob(3, companion) + _blob(5, _scalar(1, 1)) + _scalar(6, own_id)
+    fighter = _scalar(1, companion_id) + _blob(2, _scalar(4, 316)) + _blob(3, _blob(2, info))
+    roster = _event("kaa", _blob(2, fighter))
+
+    def bar(actor, spell):
+        return _event("jzj", _blob(1, _scalar(2, 1) + _scalar(3, spell) + _scalar(5, 1))
+                      + _blob(2, _blob(5, _scalar(1, spell))) + _scalar(4, own_id) + _scalar(6, actor))
+
+    result = scan_json(parse_streams(login + bag + equip + start + roster + bar(companion_id, 25403) + bar(own_id, 32435)))
+    assert result["inventory"]["objects"][0]["position"] == 28
+    comp, = result["fight"]["fighters"]
+    assert (comp["id"], comp["companion_id"], comp["owner_id"], comp["level"], comp["team"], comp["cell"]) == (-1, 11, own_id, 76, 0, 316)
+    assert result["fight_loadouts"][-1]["shortcuts"][0]["spell_id"] == 25403
+    assert result["fight_loadouts"][own_id]["shortcuts"][0]["spell_id"] == 32435
+    assert result["spells"] == []
+
+
+def test_38_elemental_damage_exposes_shield_absorbed():
+    from dofus_brain.network_scan_38 import _combat_effect
+
+    loss = _blob(1, _scalar(2, 12) + _scalar(4, 33) + _scalar(5, 12345))
+    event = _combat_effect(loss + _scalar(9, 1) + _scalar(38, 98))
+    assert (event["kind"], event["hp_loss"], event["shield_loss"]) == ("hp_loss", 33, 12)
 
 
 def test_38_resource_deltas_replace_old_skills_and_acknowledge_completion():
@@ -660,3 +903,83 @@ def test_character_header_joins_name_and_cell_from_roleplay_or_fight_actor() -> 
     fighting = NetworkCharacter(entity_id=42)
     _join_character_actor(fighting, [], [NetworkPlayer(42, "Chern-Simons", 301)])
     assert (fighting.name, fighting.cell) == ("Chern-Simons", 301)
+
+
+def test_38_login_keeps_character_skin_when_selection_look_contains_mount():
+    from dofus_brain.network_scan import parse_streams, scan_json
+    from dofus_brain.world.map_data import GameDataProvider
+
+    underlying = _blob(1, _varint(90) + _varint(900))
+    outer = _scalar(2, 2) + _blob(3, underlying)
+    appearance = _blob(2, _blob(5, outer)) + _scalar(6, 9)
+    details = _scalar(1, 75) + _blob(2, b"Test Cra") + _blob(5, appearance)
+    identity = _scalar(1, 12345) + _blob(2, details)
+    login = _event("kxo", _blob(1, _blob(2, identity)))
+    character = scan_json(parse_streams(login))["character"]
+    assert character["appearance_skins"] == [90, 900]
+    game = GameDataProvider()
+    game._tables["breeds"] = {9: {"maleLook": "{1|90||53}", "femaleLook": "{1|91||52}"}}
+    assert game.character_appearance_gender(character) == "male"
+    assert game.character_appearance_gender({**character, "appearance_skins": [90, 91]}) is None
+
+
+def test_38_auction_buyer_receipt_exposes_catalog_limits_and_clears_on_close():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    scene = _event("jrj", _scalar(11, 191102976) + _scalar(15, 95))
+    recorded_buyer = bytes.fromhex(
+        "0a630d00000040103c1a3a458502c8014a4b0c4c0d4f56d601d8011959da015edf0121e201a30264a501"
+        "25a502a6012a2bac01ec01ad01ae02af0270b00131b602b801bc0120a60128ffffffffffffffffff01350000004038ef0940a0054a05010a64e807")
+    opened = scene + _event("kfj", recorded_buyer)
+    market = scan_json(parse_streams(opened))["market"]
+    assert market["house_open"] and market["mode"] == "buy"
+    assert market["max_item_level"] == 60 and 12 in market["allowed_types"]
+    details = _scalar(3, 12) + _scalar(5, 33314)
+    listing = opened + _event("kjo", _scalar(1, 12) + _blob(2, details) + _scalar(3, 33314))
+    selected = scan_json(parse_streams(listing))["market"]["selected_listing"]
+    assert selected["gid"] == 33314 and selected["offset"] > market["session_offset"]
+    mismatch = listing + _event("kjo", _scalar(1, 12) + _blob(2, details) + _scalar(3, 33312))
+    assert "selected_listing" not in scan_json(parse_streams(mismatch))["market"]
+    closed = scan_json(parse_streams(listing + _event("kjl", b"\x08\x0b")))["market"]
+    assert closed["house_open"] is False and closed["closed_offset"] > closed["session_offset"]
+    assert "selected_listing" not in closed
+    assert not scan_json(parse_streams(opened + _event("jrx", _scalar(1, 154641))))["market"].get("house_open")
+
+
+def test_38_zone_bonuses_replace_the_snapshot_and_rank_using_subarea_levels():
+    from dofus_brain.network_scan import LiveFlowDecoder, scan_json
+
+    def row(ident: int, percent: int | None = None) -> bytes:
+        return _blob(2, (_scalar(3, percent) if percent is not None else b"") + _scalar(4, ident))
+
+    decoder = LiveFlowDecoder()
+    scene = _event("jrj", _scalar(11, 155155) + _scalar(15, 466))
+    initial = scene + _event("mcr", row(31, 67) + row(161, 66) + row(1025))
+    assert scan_json(decoder.decode(initial, b"", 3))["zone_bonuses"]["modifiers"] == {31: 67, 161: 66, 1025: 0}
+    updated = initial + _event("mcr", row(31, 62) + row(2, 65) + row(516, 67) + row(9, 90))
+    modifiers = scan_json(decoder.decode(updated, b"", 4))["zone_bonuses"]["modifiers"]
+    assert modifiers == {31: 62, 2: 65, 516: 67, 9: 90}
+    invalid = updated + _event("mcr", row(31, 99) + row(31, 10))
+    assert scan_json(decoder.decode(invalid, b"", 5))["zone_bonuses"]["modifiers"] == modifiers
+
+    data = GameDataProvider()
+    data._tables["subareas"] = {
+        31: {"level": 60, "nameId": 31, "dungeonId": -1},
+        2: {"level": 40, "nameId": 2, "dungeonId": -1},
+        516: {"level": 40, "nameId": 516, "dungeonId": 47},
+        9: {"level": 90, "nameId": 9, "dungeonId": -1},
+    }
+    data._tables["areas"] = {}
+    data._i18n = {31: "Marécages d’Amakna", 2: "Montagne des Craqueleurs", 516: "Donjon des Squelettes", 9: "Other zone"}
+    assert [r["subarea_id"] for r in data.rank_zone_bonuses(modifiers, 40, 80)] == [2, 31]
+    assert [r["subarea_id"] for r in data.rank_zone_bonuses(modifiers, 40, 80, True)] == [516, 2, 31]
+
+
+def test_38_live_wallet_delta_updates_the_observed_inventory_balance():
+    from dofus_brain.network_scan import parse_streams, scan_json
+
+    scene = _event("jrj", _scalar(11, 155155) + _scalar(15, 466))
+    initial = _event("iuf", _scalar(3, 709919))
+    delta = _event("iup", _scalar(1, 709222))
+    assert scan_json(parse_streams(scene + initial + delta))["inventory"]["kamas"] == 709222
+    assert scan_json(parse_streams(scene + delta))["inventory"]["kamas"] is None

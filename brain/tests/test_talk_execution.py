@@ -99,7 +99,7 @@ def test_aim_retry_only_accepts_the_named_npc_hover():
     async def scenario():
         hub = object.__new__(Hub)
         frame = SimpleNamespace(scale=1, image=np.zeros((600, 800, 3), dtype=np.uint8))
-        names = iter(["Test Cra", "Shani Sings"])
+        names = iter(["Test character", "Shani Sings"])
         ocr = SimpleNamespace(recognize=lambda _: [SimpleNamespace(text=next(names))])
         hub.agent = SimpleNamespace(perceiver=SimpleNamespace(grid_for=lambda *_: SimpleNamespace(ch=36, cw=72), ocr=ocr))
         hub._allowed_ocr_image = lambda image_frame: image_frame.image

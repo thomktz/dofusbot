@@ -11,7 +11,7 @@ KINDS = ("click", "move", "drag", "key", "type", "scroll", "wait")
 #: Keys allowed on every action besides the kind-specific ones.
 COMMON_KEYS = {"kind", "reason", "cell", "exact"}
 _FIELDS: dict[str, set[str]] = {
-    "click": {"x", "y", "button", "double"},
+    "click": {"x", "y", "button", "double", "modifiers"},
     "move": {"x", "y"},
     "drag": {"x", "y", "to_x", "to_y"},
     "key": {"key", "modifiers"},
@@ -72,6 +72,8 @@ def validate_action(action: Any, layout: str = "auto") -> dict[str, Any]:
         if not isinstance(dbl, bool):
             raise InvalidAction("'double' must be a bool")
         out["double"] = dbl
+        if "modifiers" in action:
+            out["modifiers"] = list(normalize_modifiers(action["modifiers"]))
     elif kind == "drag":
         out["to_x"] = _num(action, "to_x")
         out["to_y"] = _num(action, "to_y")

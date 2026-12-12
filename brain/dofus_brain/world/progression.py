@@ -6,13 +6,15 @@ from time import time
 import json
 
 
-def adjust_farm_level_after_defeat(job: dict[str, Any], reward: dict[str, Any]) -> int | None:
+def adjust_farm_level_after_defeat(job: dict[str, Any], reward: dict[str, Any], *,
+                                   defeated_total_level: int | None = None) -> int | None:
     """Lower an explicit total-level ceiling only for a confirmed defeat."""
     maximum = job.get("user_max_total_level")
     minimum = job.get("user_min_total_level", 1)
     if reward.get("outcome") != 0 or not isinstance(maximum, int) or not isinstance(minimum, int):
         return None
-    lowered = max(minimum, maximum - 5)
+    ceiling = min(maximum, defeated_total_level) if type(defeated_total_level) is int and defeated_total_level > 0 else maximum
+    lowered = max(minimum, ceiling - 5)
     if lowered == maximum:
         return None
     job["user_max_total_level"] = lowered

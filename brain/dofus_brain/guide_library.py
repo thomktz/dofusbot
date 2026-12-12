@@ -7,7 +7,7 @@ import re
 from threading import RLock
 import time
 
-from .ganymede import CATALOG_URL, GUIDE_URL, page_props
+from .ganymede import CATALOG_URL, GUIDE_URL, page_props, quest_line_phase
 from .textnorm import norm
 from .world.goal_runner import quest_prerequisite_options
 from .world.quest_criteria import quest_start_requirements
@@ -16,6 +16,7 @@ from .world.quest_criteria import quest_start_requirements
 # Guide-confirmed access requirements attached to live objectives.
 # GP4 steps 4–9 unlock the Pandala bridge used by objective 16267.
 _OBJECTIVE_ACCESS_QUESTS = {(2192, 16267): 2149}
+GUIDE_MILESTONE_VERSION = 2
 
 
 def _title_key(value: str) -> str:
@@ -44,7 +45,8 @@ def guide_start_only_ids(steps: list[dict]) -> set[int]:
     acceptance = set()
     for step in steps:
         for line in step["lines"]:
-            ident, phase = line.get("quest_id"), line["phase"]
+            ident = line.get("quest_id")
+            phase = quest_line_phase(line["phase"], line.get("text") or "", line.get("quest"))
             if ident is not None and phase in {"start", "in_progress", "end"}:
                 phases.setdefault(ident, set()).add(phase)
                 if phase == "start" and re.search(

@@ -570,3 +570,34 @@ def test_walkthrough_stop_confirms_mapless_objective_coordinates():
                  "description": "Trouver du Bois de chauffage au centre de l’île de la Cawotte"}
     sections = ["[24,-6] Entrez. Ensuite allez en [24,-7]", "[24,-7] Cliquez sur un tas de bois."]
     assert matching_guide_location(objective, sections)["section_index"] == 1
+
+
+def test_guide_reply_compares_live_menu_to_numbered_instructions_before_selecting():
+    from dofus_brain.world.guide_actions import choose_reply_for_effect
+
+    intent = {"immediate_objective": "Cross the river", "guide_steps": [
+        "Ask the guard for the crossing.", "Take the ferry unless the river is flooded."],
+        "confirmed_facts": {"river_flooded": True}}
+    dialog = {"npc": "Guard", "current": {"text": "Which route?", "options": [
+        {"reply_id": 11, "text": "Take the ferry."},
+        {"reply_id": 12, "text": "Use the footbridge."}]}}
+    decision = {"guide_step": 2, "condition_fact": "river_flooded", "options": [{"reply_id": 11, "verdict": "contradicts"},
+                                           {"reply_id": 12, "verdict": "supports"}],
+                "reason": "The flood rules out the ferry. The footbridge crosses the river.",
+                "decision": "reply", "reply_id": 12}
+
+    async def choose(_account, prompt, *, schema, validate, max_tokens):
+        assert '"river_flooded": true' in prompt
+        assert '"number": 2' in prompt and "Take the ferry unless" in prompt
+        assert schema["required"] == ["guide_step", "condition_fact", "options", "reason", "decision", "reply_id"]
+        with pytest.raises(ValueError, match="instruction is conditional"):
+            validate({**decision, "condition_fact": None})
+        with pytest.raises(ValueError, match="supplied observations"):
+            validate({**decision, "condition_fact": "invented"})
+        with pytest.raises(ValueError, match="only a reply supported"):
+            validate({**decision, "reply_id": 11})
+        with pytest.raises(ValueError, match="every available reply"):
+            validate({**decision, "options": decision["options"][1:]})
+        return SimpleNamespace(data=validate(decision))
+
+    assert asyncio.run(choose_reply_for_effect(SimpleNamespace(chat_json=choose), 0, intent, dialog, [])) == decision

@@ -129,6 +129,20 @@ def test_guide_progress_distinguishes_start_only_from_full_quests():
     assert journal["completed"] == []
 
 
+def test_guide_progress_requires_hand_in_when_its_tag_says_start():
+    quest = "Scaéroplane à très grande vitesse"
+    steps = [{"lines": [
+        {"quest_id": 239, "quest": quest, "phase": "start",
+         "text": f"Parlez à Spitte Fayeur pour lancer la quête {quest}."},
+        {"quest_id": 239, "quest": quest, "phase": "start",
+         "text": f"Reparlez lui et Donner les objets pour finir la quête {quest}."},
+    ]}]
+    journal = {"snapshot_observed": True, "active": [{"quest_id": 239}], "completed": []}
+    start_only = guide_start_only_ids(steps)
+    assert start_only == set()
+    assert guide_progress([{"id": 239}], {"quests": journal}, start_only=start_only)["completed"] == 0
+
+
 def test_start_guide_binds_character_and_registered_quest_ids(tmp_path):
     from dofus_brain.world.goal_runner import AgentGoalStore
 
@@ -147,7 +161,7 @@ def test_start_guide_binds_character_and_registered_quest_ids(tmp_path):
 
         async def advance(account):
             assert hub._agent_goals[account].job_spec["guide_goal"] == {
-                "id": 2, "character_id": 11, "quest_ids": [42], "start_only_ids": [],
+                "id": 2, "character_id": 11, "quest_ids": [42], "start_only_ids": [], "milestone_version": 2,
             }
 
         hub._advance_agent_goal = advance

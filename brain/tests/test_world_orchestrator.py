@@ -171,6 +171,22 @@ def test_equipment_slot_name_from_model_is_normalized_before_dispatch():
         tools.validate(WorldIntent("equip_inventory_item", {"object_uid": 55, "position": "unknown"}))
 
 
+def test_equip_resolves_companion_slot_and_rejects_mismatched_items():
+    state = WorldState.empty()
+    sign = {"uid": 12, "type_id": 169, "position": 63}
+    state.inventory = {"objects": [sign, {"uid": 13, "type_id": 16, "position": 63}]}
+    tools = WorldToolRegistry(state)
+    intent = WorldIntent("equip_inventory_item", {"object_uid": 12})
+    assert tools.validate(intent).args == {"object_uid": 12, "position": 28}
+    sign["position"] = 28
+    assert tools.validate(intent).args["position"] == 28
+    with pytest.raises(ValueError, match="does not match"):
+        tools.validate(WorldIntent("equip_inventory_item", {"object_uid": 13, "position": "companion"}))
+    state.fight_phase = "placement"
+    with pytest.raises(ValueError, match="outside a fight"):
+        tools.validate(intent)
+
+
 def test_world_tools_reject_invalid_fight_action():
     with pytest.raises(ValueError):
         WorldToolRegistry(WorldState.empty()).validate(WorldIntent("cast_spell", {"spell_id": 1, "cell": 2}))

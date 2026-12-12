@@ -10,9 +10,21 @@ from typing import Any
 from .textnorm import norm
 
 GUIDE_URL = "https://ganymede-app.com/guides/"
-QUEST_GUIDE_FORMAT = 3
+QUEST_GUIDE_FORMAT = 4
 CATALOG_URL = GUIDE_URL.rstrip("/")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+
+def quest_line_phase(phase: str | None, text: str, quest_name: str | None) -> str | None:
+    """Correct an acceptance tag when the instruction explicitly finishes that quest."""
+    if phase != "start" or not quest_name:
+        return phase
+    title = norm(quest_name).strip(" .!?")
+    instruction = norm(text)
+    finish = r"(?:pour (?:finir|terminer|achever|valider) la quete|to (?:finish|complete|turn in) the quest)"
+    if re.search(rf"\b{finish}\s+[«\"']?{re.escape(title)}\s*[.'\"»!?]*$", instruction):
+        return "end"
+    return phase
 
 
 class _GuidePage(HTMLParser):
@@ -97,7 +109,7 @@ class _StepMarkup(HTMLParser):
                             and tag["kind"] == "item" else {})} for tag in line.items]
         self.lines.append({
             "text": " ".join(text.split()), "quest": quest.get("questname"),
-            "phase": quest.get("status"), "replies": replies,
+            "phase": quest_line_phase(quest.get("status"), text, quest.get("questname")), "replies": replies,
             "npc": self.npc_anchor, "tags": tags, "references": line.references, "images": line.images,
             "checklist": any(a.get("data-type") == "taskItem" for _, a, _ in self.stack),
         })
@@ -419,6 +431,18 @@ def local_walkthrough(guide: dict, coords: tuple[int, int] | None) -> list[str]:
         and any(line["text"] for line in row["instructions"])]
 
 
+
+def guide_dialogue_exceptions(guide: dict, coords: tuple[int, int] | None, options: list[dict]) -> set[int]:
+    """Bind an explicit 'any answer except X' instruction to a live option set."""
+    if coords is None or len(options) < 2:
+        return set()
+    pattern = r"""(?:toutes les (?:reponses|options) sauf|any (?:answer|option|reply) except)\s+["«“]([^"»”]+)["»”]"""
+    excluded = {_key(match)
+                for section in local_walkthrough(guide, coords)
+                for match in re.findall(pattern, norm(section))}
+    return {option["reply_id"] for option in options
+            if _key(str(option.get("text") or "")) in excluded}
+
 def guide_pressure_gate(guide: dict, coords: tuple[int, int] | None) -> bool:
     """Recognize a guide instruction to stand on a plate that opens a gate."""
     return any(re.search(r"\b(?:placez|marchez|montez)\b[^.]{0,40}\b(?:dalle|plaque)\b[^.]{0,55}\b(?:ouvr\w*)\b[^.]{0,22}\b(?:grille|porte|passage)\b", norm(section))
@@ -691,6 +715,30 @@ def guide_local_talk(guide: dict, state: Any, objective: dict, quest_name: str,
     return {"name": actors[0].name, "coords": [list(state.coords)], "reply": reply,
             "checked_maps": [], "objective_id": objective.get("objective_id")} if len(actors) == 1 else None
 
+
+
+def guide_dialogue_resume_actor(guide: dict, state: Any, quest: dict, objective: dict, attempts: list) -> Any | None:
+    """Return to a guide NPC whose conversation advanced this same unfinished objective."""
+    if (state.coords is None or state.map_id != objective.get("map_id") or objective.get("reached")
+            or objective.get("protocol_observed") is not True):
+        return None
+    local_names = {_key(line["npc"])
+                   for row in guide.get("route") or () if row.get("coords") == list(state.coords)
+                   for line in row.get("instructions") or () if line.get("npc")}
+    previous_npcs = {
+        attempt["npc_id"] for attempt in attempts
+        if attempt.get("npc_id") is not None and attempt.get("map_id") == state.map_id
+        and (progress := attempt.get("progress") or {}).get("quest_id") == quest.get("quest_id")
+        and progress.get("step_id") == quest.get("step_id")
+        and any(item.get("objective_id") == objective.get("objective_id") and not item.get("reached")
+                for item in progress.get("objectives") or ())
+        and any(turn.get("confirmed") and turn.get("next_message_id") is not None
+                for turn in attempt.get("turns") or ())
+    }
+    actors = [actor for actor in state.actors.values()
+              if actor.kind == "npc" and actor.alive and actor.cell is not None
+              and actor.metadata.get("npc_id") in previous_npcs and _key(actor.name or "") in local_names]
+    return actors[0] if len(actors) == 1 else None
 
 def guide_follower_actor(guide: dict, state: Any, objective: dict) -> Any | None:
     """Resolve a guide's follower recruitment to the live actor who joins."""

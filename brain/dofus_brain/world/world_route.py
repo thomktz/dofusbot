@@ -154,21 +154,75 @@ def _surface_edge(kind, direction, skill, criterion, source, target, previous, p
                 and (position["x"] - previous["x"], position["y"] - previous["y"]) == _CARDINAL_DELTAS.get(direction))
 
 
-def autotravel_destination(route: dict, positions, graph, minimum_hops: int) -> tuple[int, int, int] | None:
-    """Find the end of the outdoor segment before any explicit crossing."""
+def autotravel_destination(route: dict, positions, graph, minimum_hops: int,
+                           *, snapshot: dict | None = None) -> tuple[int, int, int] | None:
+    """Prefer the exact outdoor destination so Dofus can use learned Zaaps."""
     steps = route.get("steps") or ()
     if len(steps) < minimum_hops:
         return None
     source = steps[0]["from_map_id"]
     previous = positions.position(source)
-    if not previous or previous.get("world_map") in (None, -1) or len(graph.zones(source)) != 1:
+    if not previous or previous.get("world_map") in (None, -1):
         return None
     world = previous["world_map"]
 
-    def unambiguous(target, position):
-        return (position is not None and position.get("world_map") == world and len(graph.zones(target)) == 1
-                and [ident for ident, other in positions.positions_at(position["x"], position["y"])
-                     if other.get("world_map") == world] == [target])
+    def unambiguous(target, position, layer, *, exterior=False):
+        return (position is not None and position.get("world_map") == layer
+                and (exterior or len(graph.zones(target)) == 1)
+                and {ident for ident, other in positions.positions_at(position["x"], position["y"])
+                     if other.get("world_map") == layer} == {target})
+
+    def client_route_access(edges):
+        access = route_access_requirements({"steps": edges}, snapshot, client_chooses_transport=True)
+        equipped = {entry.get("gid") for entry in ((snapshot or {}).get("inventory") or {}).get("objects", ())
+                    if entry.get("position") == 1}
+        return access is not None and access[0] <= equipped
+
+    destination = steps[-1]["to_map_id"]
+    position = positions.position(destination)
+    destination_layer = (position or {}).get("world_map")
+    if destination_layer not in {None, -1} and unambiguous(destination, position, destination_layer):
+        if client_route_access(steps):
+            # A ferry or tunnel in our walking graph is not proof the client
+            # needs it. /travel can select a learned Zaap and continue on foot,
+            # including on another outdoor layer. Require its exact live map
+            # ID afterward because coordinates can overlap across layers.
+            return (destination, position["x"], position["y"])
+    elif destination_layer not in {None, -1}:
+        # A coordinate can name both an outdoor map and a hidden map.
+        # Keep the exact destination, but let the client handle most of the
+        # trip if the final outdoor leg starts at an unambiguous coordinate.
+        following = position
+        for index in range(len(steps) - 1, minimum_hops - 1, -1):
+            edge = steps[index]
+            approach = edge["from_map_id"]
+            approach_position = positions.position(approach)
+            if not _surface_edge(edge["type"], edge["direction"], edge["skill_id"], edge["criterion"],
+                                 approach, edge["to_map_id"], approach_position, following):
+                break
+            if (unambiguous(approach, approach_position, destination_layer)
+                    and client_route_access(steps[:index])):
+                return (approach, approach_position["x"], approach_position["y"])
+            following = approach_position
+    entrance = steps[-1]
+    if destination_layer == -1 and len(steps) - 1 >= minimum_hops and entrance.get("type") == 32:
+        exterior_map = entrance["from_map_id"]
+        exterior = positions.position(exterior_map)
+        exterior_layer = (exterior or {}).get("world_map")
+        if (exterior_map != source and exterior_layer not in {None, -1}
+                and unambiguous(exterior_map, exterior, exterior_layer, exterior=True)
+                and (exterior["x"], exterior["y"]) == (position["x"], position["y"])
+                and client_route_access(steps[:-1])):
+            # Confirm the street map, then plan the door from the player's
+            # actual arrival zone. Travel only chooses world coordinates.
+            return (exterior_map, exterior["x"], exterior["y"])
+    if position and position.get("world_map") not in {None, -1, world}:
+        # A long prefix in the departure world is not a useful autopilot
+        # destination when the actual endpoint is on a different map layer.
+        return None
+
+    # An interior, ambiguous map or unverified requirement still needs an
+    # explicit graph transition. Autopilot may handle the outdoor approach.
 
     candidates = []
     for index, edge in enumerate(steps, 1):
@@ -180,20 +234,14 @@ def autotravel_destination(route: dict, positions, graph, minimum_hops: int) -> 
         source, previous = target, position
         if index >= minimum_hops:
             candidates.append((target, position))
-    target = steps[-1]["to_map_id"]
-    if source != target:
-        # A shortest graph route may use a tunnel even though the surface
-        # connects the two maps. Prove a surface alternative so the client
-        # can choose its own Zaap all the way to the destination.
-        position = positions.position(target)
-        if unambiguous(target, position) and graph.surface_reachable(steps[0]["from_map_id"], target, positions.position):
-            return (target, position["x"], position["y"])
     return next(((ident, position["x"], position["y"]) for ident, position in reversed(candidates)
-                 if unambiguous(ident, position)), None)
+                 if unambiguous(ident, position, world)), None)
 
 
-def route_access_weapons(route: dict[str, Any], snapshot: dict[str, Any] | None = None) -> frozenset[int] | None:
-    """Return needed weapons after checking route gates against confirmed character state."""
+def route_access_requirements(route: dict[str, Any], snapshot: dict[str, Any] | None = None,
+                              *, plan_quests: bool = False,
+                              client_chooses_transport: bool = False) -> tuple[frozenset[int], frozenset[int]] | None:
+    """Return needed weapons and, for quest planning only, unfinished quest gates."""
     from .quest_criteria import criterion_branches
 
     snapshot = snapshot or {}
@@ -212,6 +260,7 @@ def route_access_weapons(route: dict[str, Any], snapshot: dict[str, Any] | None 
                 quantities[gid] = quantities.get(gid, 0) + quantity
     energy = (snapshot.get("character") or {}).get("energy_points")
     ids = set()
+    quests = set()
     for step in route.get("steps") or ():
         condition = str(step.get("criterion") or "").strip()
         if not condition:
@@ -223,6 +272,7 @@ def route_access_weapons(route: dict[str, Any], snapshot: dict[str, Any] | None 
         supported = []
         for branch in branches:
             weapons = set()
+            missing_quests = set()
             for predicate in branch:
                 if match := re.fullmatch(r"POE(\d+),1", predicate):
                     weapons.add(int(match[1]))
@@ -231,6 +281,14 @@ def route_access_weapons(route: dict[str, Any], snapshot: dict[str, Any] | None 
                         break
                 elif match := re.fullmatch(r"(Qf=|OA=|PK>|CE>)(\d+)", predicate):
                     key, value = match[1], int(match[2])
+                    if client_chooses_transport and step.get("type") == 32 and key in {"OA=", "PK>"}:
+                        # The walking graph's ferry or portal can demand a
+                        # badge or fare. Dofus chooses and validates its own
+                        # transport when we submit a destination to /travel.
+                        continue
+                    if key == "Qf=" and plan_quests and value not in completed:
+                        missing_quests.add(value)
+                        continue
                     confirmed = (value in completed if key == "Qf=" else
                                  value in achievements if key == "OA=" else
                                  type(energy) is int and energy > value if key == "CE>" else
@@ -240,11 +298,19 @@ def route_access_weapons(route: dict[str, Any], snapshot: dict[str, Any] | None 
                 else:
                     break
             else:
-                supported.append(weapons)
+                supported.append((weapons, missing_quests))
         if not supported:
             return None
-        ids.update(min(supported, key=lambda weapons: (len(weapons - equipped), len(weapons), sorted(weapons))))
-    return frozenset(ids)
+        weapons, missing_quests = min(supported, key=lambda branch: (
+            len(branch[1]), len(branch[0] - equipped), len(branch[0]), sorted(branch[0]), sorted(branch[1])))
+        ids.update(weapons)
+        quests.update(missing_quests)
+    return frozenset(ids), frozenset(quests)
+
+
+def route_access_weapons(route: dict[str, Any], snapshot: dict[str, Any] | None = None) -> frozenset[int] | None:
+    access = route_access_requirements(route, snapshot)
+    return access[0] if access is not None else None
 
 
 def _active_quest_range_matches(criterion: str, quest_id: int, objective_id: int) -> bool:

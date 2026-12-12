@@ -6,6 +6,14 @@ from dofus_brain.world.state import WorldState
 from dofus_brain.world.orchestrator import LocalWorldOrchestrator
 
 
+def guided_decision(reason, selected, schema):
+    ids = schema["properties"]["reply_id"]["enum"]
+    return {"guide_step": 1, "condition_fact": None,
+            "options": [{"reply_id": ident, "verdict": "supports" if ident == selected else "unknown"}
+                        for ident in ids if ident is not None],
+            "reason": reason, "decision": "reply", "reply_id": selected}
+
+
 def test_starter_retry_remembers_the_failed_branch_before_quest_acceptance():
     async def scenario():
         hub = object.__new__(Hub)
@@ -183,7 +191,7 @@ def test_ambiguous_quest_dialogue_loads_relevant_guide_before_model():
         seen = []
         async def choose(account, prompt, **kwargs):
             seen.append((run.job_spec.get('guide_context'), prompt))
-            return SimpleNamespace(data={'reason': 'Challenge matches the guide.', 'decision': 'reply', 'reply_id': 1})
+            return SimpleNamespace(data=guided_decision("Challenge matches the guide.", 1, kwargs["schema"]))
         hub._llm_coordinator = SimpleNamespace(chat_json=choose)
         hub.execute_agent_intent = lambda *args: {'sent': True}
         quests = [{'quest_id': 1, 'name': 'Other', 'objectives': [{'map_id': 9, 'reached': False}]},
@@ -232,17 +240,19 @@ def test_quest_dialogue_reopens_failed_branch_and_excludes_it_from_next_model_ch
         calls = []
 
         async def choose(account, prompt, schema, validate, **kwargs):
-            assert list(schema["properties"]) == ["reason", "decision", "reply_id"]
+            assert list(schema["properties"]) == ["guide_step", "condition_fact", "options", "reason", "decision", "reply_id"]
             permitted = schema["properties"]["reply_id"]["enum"]
             calls.append(permitted)
             assert '"description": "Donner du lait", "reached": true' in prompt
             assert "Constater sa tristesse" in prompt
             if len(calls) == 1:
-                return SimpleNamespace(data={"reason": "Test the initial branch.", "decision": "reply", "reply_id": 1})
+                return SimpleNamespace(data=guided_decision("Test the initial branch.", 1, schema))
             assert "no_quest_progress" in prompt
             assert "Soki" in prompt
-            return SimpleNamespace(data=validate({"reason": "The guide says to observe his sadness after the walk.",
-                                                 "decision": "reply", "reply_id": 2}))
+            assert '"path": [{"message_id": 99' in prompt
+            assert '"result": "no_quest_progress"' in prompt
+            return SimpleNamespace(data=validate(guided_decision(
+                "The guide says to observe his sadness after the walk.", 2, schema)))
 
         hub._llm_coordinator = SimpleNamespace(chat_json=choose)
         sent = []
@@ -316,7 +326,7 @@ def test_open_starter_dialogue_does_not_inherit_the_active_quests_guide():
             assert "Accept The class quest from A starter" in prompt
             assert "Meet the class trainer." in prompt
             assert "Find the tourists." not in prompt
-            return SimpleNamespace(data={"reason": "The class question can lead to the offer.", "decision": "reply", "reply_id": 1})
+            return SimpleNamespace(data=guided_decision("The class question can lead to the offer.", 1, kwargs["schema"]))
 
         hub._prepare_quest_guide = prepare
         hub._llm_coordinator = SimpleNamespace(chat_json=choose)
@@ -365,3 +375,74 @@ def test_unmapped_tavern_guide_context_includes_visible_npc_and_instruction():
     assert context["actors"][0]["entity_id"] == -20001
     assert "parler à Aléha" in context["guide_excerpt"]
     assert context["active_quests"][0]["objectives"][0]["objective_id"] == 9775
+
+
+def test_completed_quest_closes_its_dialogue_and_waits_for_confirmation():
+    hub = object.__new__(Hub)
+    run = AgentGoalRun(0, "Follow the guide", job_kind="questing")
+    run.job_spec["open_quest_dialogue"] = {"progress": {"quest_id": 239}, "map_id": 42, "actor_id": -20}
+    payload = {"map_id": 42, "dialog": {"actor_id": -20, "options": [{"reply_id": 3}]},
+               "quests": {"completed": [{"quest_id": 239}]}}
+    sent = []
+    hub.execute_agent_intent = lambda action, args, reason: sent.append(action) or {"sent": True}
+
+    assert not hub._close_completed_quest_dialogue(run, {**payload, "fight": {"active": True}})
+    assert not hub._close_completed_quest_dialogue(run, {**payload, "dialog": {"actor_id": -21}})
+    assert hub._close_completed_quest_dialogue(run, payload)
+    assert run.state == "waiting_confirmation"
+    assert sent == ["leave_dialogue"]
+    assert not hub._close_completed_quest_dialogue(run, {**payload, "dialog": None})
+
+
+def test_guide_completion_closes_an_untracked_terminal_dialogue():
+    hub = object.__new__(Hub)
+    run = AgentGoalRun(0, "Follow the guide", job_kind="questing")
+    payload = {"dialog": {"stages": [{"options": [{"reply_id": 3}]},
+                                     {"replies_decoded": True, "options": []}]}}
+    hub.execute_agent_intent = lambda action, args, reason: {"sent": action == "leave_dialogue"}
+    assert not hub._close_completed_quest_dialogue(run, payload)
+    assert hub._close_completed_quest_dialogue(run, payload, allow_terminal=True)
+    assert run.state == "waiting_confirmation"
+
+
+def test_reply_that_advanced_to_another_question_is_not_a_failed_branch_when_dialogue_closes():
+    hub = object.__new__(Hub)
+    run = AgentGoalRun(0, "Cross the river", job_kind="questing")
+    hub._agent_goals = {0: run}
+    quest = {"quest_id": 60, "step_id": 4, "objectives": [{"objective_id": 9, "reached": False}]}
+    progress = hub._quest_dialogue_progress(quest)
+    turn = {"message_id": 1001, "reply_id": 11, "text": "Verify the crossing", "alternatives": [12]}
+    run.job_spec["open_quest_dialogue"] = {"map_id": 42, "actor_id": -20, "npc_id": 5,
+                                          "progress": progress, "turns": [turn], "stock": {}}
+    pending = NativePendingAction("choose_dialogue_reply", {"reply_id": 11}, {})
+    hub._record_quest_action_confirmation(0, pending, {"map_id": 42,
+                                                       "dialog": {"actor_id": -20, "message_id": 1002}})
+    assert turn["next_message_id"] == 1002
+    assert not hub._retry_finished_quest_dialogue(run, WorldState.from_scan({"map_id": 42}), [quest], None)
+    assert run.job_spec["quest_dialogue_history"][0]["branch"] is None
+
+
+def test_terminated_dialogue_does_not_reopen_after_reconnecting_on_the_same_map():
+    hub = object.__new__(Hub)
+    run = AgentGoalRun(0, "Cross the river", job_kind="questing")
+    quest = {"quest_id": 60, "step_id": 4, "objectives": [{"objective_id": 9, "reached": False}]}
+    run.job_spec["open_quest_dialogue"] = {
+        "map_id": 42, "actor_id": -20, "npc_id": 5, "stock": {},
+        "progress": hub._quest_dialogue_progress(quest),
+        "turns": [{"message_id": 1001, "reply_id": 11, "text": "Verify the crossing",
+                   "alternatives": [12], "confirmed": True, "terminal_receipt": {"client_port": 62000}}],
+    }
+    fresh = {"map_id": 42, "flow": {"client_port": 62001}}
+    assert not hub._retry_finished_quest_dialogue(run, WorldState.from_scan(fresh), [quest], None, fresh)
+    assert run.job_spec["quest_dialogue_history"][0]["outcome"] == "scene_or_inventory_changed"
+
+
+def test_failure_recovery_cannot_click_a_quest_reply_rejected_by_dialogue_planner():
+    hub = object.__new__(Hub)
+    run = AgentGoalRun(0, "Cross the river", job_kind="questing")
+    hub._selected_result = lambda: {"map_id": 42, "dialog": {"message_id": 11, "replies": [12, 13]}}
+    hub._failure_review_scope = lambda _payload: "live-dialogue"
+    proposal = {"action": "choose_dialogue_reply", "args": {"reply_id": 12}}
+    recovery = {"scope": "live-dialogue", "evidence": {"alternative": proposal}}
+
+    assert not hub._apply_goal_failure_alternative(run, recovery)

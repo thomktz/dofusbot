@@ -189,8 +189,26 @@ class Controller:
         win = self.find_window_by_pid(pid)
         if win is None:
             raise WindowNotFound(f"Dofus window for pid {pid} not found")
-        if not self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame)):
-            raise WindowNotFrontmost(f"could not focus Dofus pid {pid}")
+        self._ensure_pid_focus(win)
+
+    def _ensure_pid_focus(self, win: WindowInfo, *, allow_activation: bool = True) -> None:
+        if self.b.frontmost_pid() == win.pid:
+            return
+        if not allow_activation:
+            raise WindowNotFrontmost(f"Dofus pid {win.pid} is not frontmost; speculative movement skipped")
+        for attempt in range(2):
+            if attempt:
+                # macOS can ignore the first request while another window is
+                # activating. Resolve the AX handle again before retrying.
+                self._handles.pop(win.window_id, None)
+            self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame))
+            for _ in range(10):
+                if self.b.frontmost_pid() == win.pid:
+                    return
+                self._sleep(0.05)
+        front = self.b.frontmost_pid()
+        if front != win.pid:
+            raise WindowNotFrontmost(f"Dofus pid {win.pid} could not be focused (frontmost pid: {front})")
 
     def _ax_title(self, w: RawWindow) -> str | None:
         if w.window_id not in self._title_cache:
@@ -553,7 +571,10 @@ class Controller:
             with self._ks.action(self.b.mouse_position()):
                 if kind == "click":
                     sx, sy = to_screen(a["x"], a["y"])
-                    self._driver.click(sx, sy, a["button"], a["double"])
+                    if a.get("modifiers"):
+                        self._driver.modified_click(sx, sy, a["button"], a["double"], a["modifiers"])
+                    else:
+                        self._driver.click(sx, sy, a["button"], a["double"])
                 elif kind == "move":
                     self._driver.move(*to_screen(a["x"], a["y"]))
                 elif kind == "drag":
@@ -584,19 +605,8 @@ class Controller:
             if win is None:
                 raise WindowNotFound(f"Dofus window for pid {pid} not found")
             window_found = time.perf_counter()
-            if (self.require_frontmost or not allow_activation) and self.b.frontmost_pid() != win.pid:
-                if not allow_activation:
-                    raise WindowNotFrontmost(f"Dofus pid {pid} is not frontmost; speculative movement skipped")
-                # Resolving the Accessibility window can block; it is only
-                # needed for activation, not for input to a foreground PID.
-                handle = self._ax_handle(win.window_id, win.pid, win.frame)
-                self.b.activate(win.pid, handle)
-                for _ in range(10):
-                    self._sleep(0.05)
-                    if self.b.frontmost_pid() == win.pid:
-                        break
-            if (self.require_frontmost or not allow_activation) and self.b.frontmost_pid() != win.pid:
-                raise WindowNotFrontmost(f"Dofus pid {pid} could not be focused")
+            if self.require_frontmost or not allow_activation:
+                self._ensure_pid_focus(win, allow_activation=allow_activation)
             focused = time.perf_counter()
             c = win.content
             check_in_window(a, c.w, c.h)
@@ -609,7 +619,12 @@ class Controller:
                 return sx, sy
             with self._ks.action(self.b.mouse_position()):
                 driver_started = time.perf_counter()
-                if a["kind"] == "click": driver.click(*to_screen(a["x"], a["y"]), a["button"], a["double"])
+                if a["kind"] == "click":
+                    sx, sy = to_screen(a["x"], a["y"])
+                    if a.get("modifiers"):
+                        driver.modified_click(sx, sy, a["button"], a["double"], a["modifiers"])
+                    else:
+                        driver.click(sx, sy, a["button"], a["double"])
                 elif a["kind"] == "move": driver.move(*to_screen(a["x"], a["y"]))
                 elif a["kind"] == "key": driver.key(a["key"], a["modifiers"])
                 elif a["kind"] == "type": driver.type_text(a["text"])
@@ -642,20 +657,16 @@ class Controller:
             if win is None:
                 raise WindowNotFound(f"Dofus window for pid {pid} not found")
             found = time.perf_counter()
-            if self.require_frontmost and self.b.frontmost_pid() != win.pid:
-                self.b.activate(win.pid, self._ax_handle(win.window_id, win.pid, win.frame))
-                for _ in range(10):
-                    self._sleep(0.05)
-                    if self.b.frontmost_pid() == win.pid:
-                        break
-            if self.require_frontmost and self.b.frontmost_pid() != win.pid:
-                raise WindowNotFrontmost(f"Dofus pid {pid} could not be focused")
+            if self.require_frontmost:
+                self._ensure_pid_focus(win)
             focused = time.perf_counter()
             c = win.content
             check_in_window(click_action, c.w, c.h)
             sx, sy = window_to_screen(c, click_action["x"], click_action["y"])
             self._guard_point(win, sx, sy)
             validate()
+            if self.require_frontmost and self.b.frontmost_pid() != win.pid:
+                raise WindowNotFrontmost("Dofus lost focus before the spell shortcut")
             with self._ks.action(self.b.mouse_position()):
                 key_start = time.perf_counter()
                 self._combat_driver.key(key_action["key"], key_action["modifiers"])

@@ -123,6 +123,37 @@ def test_harvest_path_respects_asset_movement_zones_and_elevation():
     assert rank_harvest_candidates(result, nodes)["candidates"][0]["approach_cell"] == middle
 
 
+def test_harvest_batch_minimizes_total_walking_instead_of_taking_nearest_first():
+    from dofus_brain.game.grid import Grid
+    from dofus_brain.world.offline_planning import harvest_node_order
+
+    grid = Grid()
+    start = 286
+    u, v = grid.uv(start)
+    cells = {offset: grid.from_uv(u + offset, v) for offset in range(-2, 5)}
+    result = {"map_id": 42, "character": {"cell": start},
+              "terrain": {"map_id": 42, "walkable_cells": list(cells.values())}}
+    ranked = [{"element_id": index, "approach_cell": cells[offset], "path_cost": abs(offset)}
+              for index, offset in enumerate((1, -2, 4))]
+    assert [node["element_id"] for node in harvest_node_order(result, ranked)] == [1, 0, 2]
+
+
+def test_harvest_does_not_count_adjacency_across_a_cliff():
+    from dofus_brain.world.offline_planning import rank_harvest_candidates
+
+    upper, lower, mineral = 101, 114, 100
+    floors, zones = [0] * 560, [0] * 560
+    floors[lower] = floors[mineral] = -100
+    zones[lower] = zones[mineral] = 1
+    terrain = {"map_id": 42, "walkable_cells": [upper, lower, mineral],
+               "movement_floors": floors, "movement_zones": zones, "farm_cells": [mineral]}
+    result = {"map_id": 42, "character": {"cell": upper}, "terrain": terrain}
+    nodes = [{"element_id": 1, "cell": mineral}]
+    assert rank_harvest_candidates(result, nodes)["candidates"] == []
+    result["character"]["cell"] = lower
+    assert rank_harvest_candidates(result, nodes)["candidates"][0]["approach_cell"] == lower
+
+
 def test_harvest_approach_does_not_treat_farm_cells_as_standing_positions():
     from dofus_brain.game.grid import Grid
     from dofus_brain.world.offline_planning import rank_harvest_candidates
@@ -230,7 +261,7 @@ def test_pack_assessment_never_claims_a_win():
 def test_pack_assessment_requires_protocol_confirmed_full_health():
     assessment = pack_assessment({"level": 10, "hp": 70, "hp_max": 100}, {"entity_id": -1, "cell": 3, "members": []})
     assert assessment["fight_ready"] is False
-    assert "wait for full health" in assessment["fight_readiness_reason"]
+    assert "not at full health" in assessment["fight_readiness_reason"]
 
 
 def test_scouting_at_low_hp_keeps_the_full_health_attack_requirement():

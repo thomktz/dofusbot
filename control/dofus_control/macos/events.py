@@ -54,13 +54,13 @@ def mouse_position() -> tuple[float, float]:
     return (float(p.x), float(p.y))
 
 
-def post_mouse(kind: str, x: float, y: float, button: str = "left", click_state: int = 1) -> None:
+def post_mouse(kind: str, x: float, y: float, button: str = "left", click_state: int = 1, *, flags: int = 0) -> None:
     etype = _MOUSE_TYPES[(kind, button)]
     ev = Quartz.CGEventCreateMouseEvent(_src(), etype, Quartz.CGPointMake(float(x), float(y)), _BUTTONS[button])
     if ev is None:
         raise RuntimeError("CGEventCreateMouseEvent failed")
     Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, int(click_state))
-    Quartz.CGEventSetFlags(ev, 0)  # don't inherit modifiers the user may be holding
+    Quartz.CGEventSetFlags(ev, flags)  # use only the modifiers requested by this action
     _tag_and_post(ev)
 
 

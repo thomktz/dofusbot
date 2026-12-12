@@ -9,7 +9,7 @@ export function AgentGoalPanel({ status, questProgress, mapId, connected, onStar
   status: AgentGoalStatus; questProgress: QuestProgressStatus; mapId?: number | null; connected: boolean;
   onStart: (goal: string, onComplete: "leave_open" | "quit_game") => void; onSend: (text: string) => void; onPause: () => void; onResume: () => void; onReset: () => void; onQuestPlan: () => void;
   onChallengeBonus: (bonus: "auto" | "xp" | "drop") => void;
-  onFarmingLimits: (limits: { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null }) => void;
+  onFarmingLimits: (limits: { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null; fight_hp_percent: number }) => void;
   onStartWorkflow: (title: string, steps: Record<string, unknown>[], bank: WorkflowBankOptions) => Promise<boolean>;
 }) {
   const [text, setText] = useState("");
@@ -18,6 +18,7 @@ export function AgentGoalPanel({ status, questProgress, mapId, connected, onStar
   const [onComplete, setOnComplete] = useState<"leave_open" | "quit_game">("leave_open");
   const [now, setNow] = useState(() => Date.now());
   const [limits, setLimits] = useState({ min_level: "", max_level: "", min_size: "", max_size: "" });
+  const [healthLimit, setHealthLimit] = useState("100");
   const transcript = useRef<HTMLDivElement>(null);
   const run = status.run;
   const guideId = guideIdForRun(run);
@@ -44,6 +45,8 @@ export function AgentGoalPanel({ status, questProgress, mapId, connected, onStar
     : undefined;
   const farm = run?.job_spec;
   const pendingLimits = farm?.pending_farming_limits;
+  const savedHealthLimit = pendingLimits?.fight_hp_percent ?? farm?.fight_hp_percent ?? 100;
+  useEffect(() => { setHealthLimit(String(savedHealthLimit)); }, [run?.goal, savedHealthLimit]);
   useEffect(() => {
     const p = pendingLimits;
     setLimits({ min_level: String((p ? p.min_level : farm?.user_min_total_level) ?? ""),
@@ -52,7 +55,9 @@ export function AgentGoalPanel({ status, questProgress, mapId, connected, onStar
       max_size: String((p ? p.max_size : farm?.user_max_pack_size ?? farm?.max_pack_size) ?? "") });
   }, [run?.goal, farm?.user_min_total_level, farm?.user_max_total_level, farm?.user_min_pack_size, farm?.user_max_pack_size, farm?.min_pack_size, farm?.max_pack_size, JSON.stringify(pendingLimits)]);
   const parsedLimits = Object.fromEntries(Object.entries(limits).map(([key, value]) => [key, value === "" ? null : Number(value)])) as { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null };
-  const validLimits = Object.entries(parsedLimits).every(([key, n]) => n == null || (Number.isInteger(n) && n >= 1 && n <= (key.endsWith("size") ? 8 : 1600))) &&
+  const healthPercent = Number(healthLimit);
+  const validLimits = Number.isInteger(healthPercent) && healthPercent >= 1 && healthPercent <= 100 &&
+    Object.entries(parsedLimits).every(([key, n]) => n == null || (Number.isInteger(n) && n >= 1 && n <= (key.endsWith("size") ? 8 : 1600))) &&
     (parsedLimits.min_level == null || parsedLimits.max_level == null || parsedLimits.min_level <= parsedLimits.max_level) &&
     (parsedLimits.min_size == null || parsedLimits.max_size == null || parsedLimits.min_size <= parsedLimits.max_size);
   const lastJob = run?.job?.latest_result;
@@ -170,8 +175,10 @@ export function AgentGoalPanel({ status, questProgress, mapId, connected, onStar
           {((farm?.stats?.resource_unpriced ?? 0) + (farm?.stats?.resource_unknown_category ?? 0)) > 0 && <div title="Not included in the value estimate"><i>?</i><span>{farm?.stats?.resource_unpriced ?? 0} unpriced resources · {farm?.stats?.resource_unknown_category ?? 0} unclassified drops</span></div>}
         </div>
         {farm?.target_kind === "monster" && <div className="farm-limits" aria-label="Edit farming limits">
-          <strong>Farming limits</strong><div className="farm-limit-fields">{([ ["min_level", "Min group level"], ["max_level", "Max group level"], ["min_size", "Min monsters"], ["max_size", "Max monsters"] ] as const).map(([key, label]) => <label key={key}>{label}<input type="number" min="1" max={key.endsWith("size") ? 8 : 1600} value={limits[key]} placeholder="Any" onChange={e => setLimits(old => ({ ...old, [key]: e.target.value }))} /></label>)}</div>
-          <div className="farm-limit-footer"><button disabled={!connected || !validLimits} onClick={() => onFarmingLimits(parsedLimits)}>Save limits</button><small>{pendingLimits ? "Saved · applies when out of combat" : "Applies now, or after the current fight"}</small></div>
+          <strong>Farming limits</strong><div className="farm-limit-fields">{([ ["min_level", "Min group level"], ["max_level", "Max group level"], ["min_size", "Min monsters"], ["max_size", "Max monsters"] ] as const).map(([key, label]) => <label key={key}>{label}<input type="number" min="1" max={key.endsWith("size") ? 8 : 1600} value={limits[key]} placeholder="Any" onChange={e => setLimits(old => ({ ...old, [key]: e.target.value }))} /></label>)}
+            <label>Fight health threshold (%)<input type="number" min="1" max="100" step="1" value={healthLimit} onChange={e => setHealthLimit(e.target.value)} /></label>
+          </div>
+          <div className="farm-limit-footer"><button disabled={!connected || !validLimits} onClick={() => onFarmingLimits({ ...parsedLimits, fight_hp_percent: healthPercent })}>Save limits</button><small>{pendingLimits ? "Saved · applies when out of combat" : "Applies now, or after the current fight"}</small></div>
         </div>}
         {farm?.progression && <div className="progression-insight"><i>◈</i><span>{farm.progression.observations_total ?? farm.progression.observations?.length ?? 0} fights assessed · {farm.progression.reason}</span></div>}
         {farm?.progression?.model_review && <div className="progression-insight"><i>✦</i><div><span>{farm.progression.model_review.target_map_id != null ? `Suggested map ${farm.progression.model_review.target_map_id} · historical sighting · ` : ""}{farm.progression.model_review.reason}</span>{farm.progression.model_review.next_steps.map((step, index) => <div className="progression-step" key={index}>→ {step}</div>)}</div></div>}

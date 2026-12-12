@@ -4,6 +4,15 @@ from dofus_brain.ocr.backends import OcrLine
 from dofus_brain.perception.challenge_controls import choice_controls, choose_card, reward_control
 
 
+def test_challenge_selection_prefers_statue_when_the_opener_can_shoot_from_placement():
+    controls = {"cards": [{"bonus": 95}, {"bonus": 100}]}
+    proposals = [{"id": 17, "name": "Intouchable", "drop_bonus": 95},
+                 {"id": 2, "name": "Statue", "drop_bonus": 100}]
+    assert choose_card(controls, proposals, "drop", standing_coverage=4, enemy_count=5,
+                       enemy_can_reach=True) == (1, 2)
+    assert choose_card(controls, proposals, "drop", standing_coverage=0, enemy_count=5) == (0, 17)
+
+
 def test_random_challenge_control_uses_panel_label():
     from dofus_brain.perception.challenge_controls import random_challenge_control
     from dofus_brain.ocr.backends import OcrLine

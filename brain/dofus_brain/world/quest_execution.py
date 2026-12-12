@@ -298,12 +298,12 @@ def quest_kill_targets(quest: dict[str, Any], monster_name, *, include_parallel:
     focus = next((objective for objective in quest.get("objectives") or ()
                   if objective.get("protocol_observed") is True and not objective.get("reached")), None)
     objectives = quest.get("objectives") or ()
-    if include_parallel and focus and focus.get("type_id") == 14 and not focus.get("map_id"):
-        # Concurrent counters on the current quest step may all advance in the
-        # same hunt. Keep location-bound encounters under single-objective focus.
+    if include_parallel and focus and focus.get("type_id") in {6, 14} and not focus.get("map_id"):
+        # Concurrent kill objectives on this step may advance in any order.
+        # Keep location-bound encounters under single-objective focus.
         objectives = [focus, *(item for item in quest.get("all_objectives") or objectives
                                if item.get("objective_id") != focus.get("objective_id")
-                               and item.get("type_id") == 14 and not item.get("map_id"))]
+                               and item.get("type_id") == focus["type_id"] and not item.get("map_id"))]
     targets = []
     for objective in objectives:
         if (objective.get("reached") or objective.get("protocol_observed") is not True

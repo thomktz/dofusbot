@@ -8,6 +8,16 @@ from typing import Any
 from ..textnorm import norm, tokens
 
 
+def guide_dungeon_destination(steps: list[str], dungeon_named) -> dict | None:
+    """Resolve an explicit dungeon entry instruction against the installed catalog."""
+    matches = {}
+    for step in steps:
+        entry = re.fullmatch(r"(?:entrez dans|enter)\s+(?:(?:le|la|les|the)\s+|l')?(.+?)\s*[.!]?", norm(step))
+        if entry and (dungeon := dungeon_named(entry[1])):
+            matches[dungeon["id"]] = dungeon
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
 def visit_purchase_requirement(npc_name: str, sections: list[str], items_named_in, npc_named_in) -> dict | None:
     """Resolve a priced prerequisite explicitly attached to a visit in the guide."""
     if not npc_name:
@@ -40,6 +50,76 @@ def visit_purchase_requirement(npc_name: str, sections: list[str], items_named_i
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
+def verified_guide_fact_reply(steps: list[str], question: str, options: list[dict], facts: dict) -> dict | None:
+    """Apply a walkthrough rule whose input value is already known."""
+    body = norm(question)
+    rules = [norm(step) for step in steps]
+    matches = []
+    gender = facts.get("character_gender")
+    if (gender in {"male", "female"} and re.search(r"\b(?:sexe|gender|sex)\b", body)
+            and any(re.search(r"\b(?:sexe de votre personnage|your character.s (?:gender|sex))\b", rule) for rule in rules)):
+        names = {"male": {"masculin", "male"}, "female": {"feminin", "female"}}
+        matches.extend(option for option in options
+                       if norm(option.get("text") or "").strip("«»\"' .!?") in names[gender])
+    pods = facts.get("free_pods")
+    if type(pods) is int and pods >= 0 and re.search(r"\b(?:porter|carry)\b", body):
+        ranges = [m for rule in rules for m in re.finditer(
+            r"\bentre\s+(\d+)\s+et\s+(\d+)\s+pods?\s+libres?\s*,\s*repondez\s+(.+?)[.!?]?$", rule)]
+        floors = [m for rule in rules for m in re.finditer(
+            r"\b(\d+)\s+pods?\s+(?:de\s+)?libres?\s+ou\s+plus\s*,\s*repondez\s+(.+?)[.!?]?$", rule)]
+        answers = {m[3] for m in ranges if int(m[1]) <= pods <= int(m[2])}
+        answers.update(m[2] for m in floors if pods >= int(m[1]))
+        for answer in answers:
+            phrase = answer.rstrip(".!? ")
+            if not set(phrase.split()[1:]).intersection(body.split()):
+                continue
+            matches.extend(option for option in options
+                           if re.match(re.escape(phrase) + r"(?:\s|$)", norm(option.get("text") or "").strip("«»\"' .!?")))
+    return matches[0] if len(matches) == 1 else None
+
+
+def numbered_guide_reply(steps: list[str], question: str, options: list[dict]) -> dict | None:
+    """Match the literal answer in a numbered guide question to a live reply."""
+    def words(text: str) -> list[str]:
+        value = norm(text)
+        meaningful = tokens(value)
+        return [word for word in re.findall(r"\w+", value) if word in meaningful]
+
+    candidates = {}
+    for step in steps:
+        line = re.fullmatch(r"(?:premiere|[a-z]+ieme|\d+(?:e|er)?) question\s*:\s*(.+)", norm(step))
+        if not line:
+            continue
+        expected = words(line[1])
+        if not expected or not set(expected).intersection(words(question)):
+            continue
+        for option in options:
+            if words(option.get("text") or "") == expected:
+                candidates[option["reply_id"]] = option
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+def conditional_guide_replies(steps: list[str], question: str, options: list[dict]) -> list[int]:
+    """Resolve a quoted condition and its two explicitly named answers."""
+    def label(text: str) -> str:
+        return norm(text).strip("«»\"' .!?")
+
+    pattern = (r'\b(?:si|if)\b[^.!?]*?["«“]([^"»”]+)["»”][^.!?]*?'
+               r'\b(?:repondez|repondre|answer|reply)\s+([^.!?]+)[.!?]\s*'
+               r'(?:sinon|otherwise)\b\s*[, :]*'
+               r'(?:(?:repondez|repondre|answer|reply)\s+)?([^.!?]+)')
+    available = {}
+    for option in options:
+        available.setdefault(label(option.get("text") or ""), []).append(option["reply_id"])
+    pairs = set()
+    for step in steps:
+        for cue, yes, no in re.findall(pattern, norm(step)):
+            first, second = available.get(label(yes), ()), available.get(label(no), ())
+            if label(cue) in label(question) and len(first) == len(second) == 1 and first != second:
+                pairs.add((first[0], second[0]))
+    return list(next(iter(pairs))) if len(pairs) == 1 else []
+
+
 async def choose_reply_for_effect(coordinator: Any, account_id: int, intent: dict, dialog: dict,
                                   alternatives: list[str], *, review_empty: bool = False) -> dict:
     """Assess one live stage against the intended effect, including a different interaction."""
@@ -49,6 +129,12 @@ async def choose_reply_for_effect(coordinator: Any, account_id: int, intent: dic
     if not replies and not review_empty:
         return {"reason": "The current dialogue has no decoded replies.", "decision": "uncertain", "reply_id": None}
 
+    guide_steps = [text for text in intent.get("guide_steps", ()) if text]
+    guide_refs = list(range(1, len(guide_steps) + 1))
+    facts = {key: value for key, value in (intent.get("confirmed_facts") or {}).items() if value is not None}
+    conditional_steps = {index for index, step in enumerate(guide_steps, start=1)
+                         if re.search(r"\b(?:if|unless|si|a condition que)\b", norm(step))}
+
     def validate(data):
         if not isinstance(data, dict):
             raise ValueError("expected an interaction decision")
@@ -56,34 +142,80 @@ async def choose_reply_for_effect(coordinator: Any, account_id: int, intent: dic
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("give a short reason grounded in the current objective and the available evidence")
         kind, ident = data.get("decision"), data.get("reply_id")
+        if guide_steps:
+            source = data.get("guide_step")
+            if source is not None and (type(source) is not int or source not in guide_refs):
+                raise ValueError("cite a supplied guide instruction or use null when none applies")
+            fact = data.get("condition_fact")
+            if fact is not None and (not isinstance(fact, str) or fact not in facts):
+                raise ValueError("the deciding fact must come from the supplied observations")
+            if kind == "reply" and source in conditional_steps and fact is None:
+                raise ValueError("this guide instruction is conditional; cite a confirmed fact or stay uncertain")
+            assessments = data.get("options")
+            if (not isinstance(assessments, list) or not all(isinstance(item, dict) for item in assessments)
+                    or len(assessments) != len(replies)
+                    or any(type(item.get("reply_id")) is not int
+                           or item.get("verdict") not in ("supports", "contradicts", "unknown") for item in assessments)
+                    or {item["reply_id"] for item in assessments} != set(replies)):
+                raise ValueError("assess every available reply once before making a decision")
+            supported = {item["reply_id"] for item in assessments if item["verdict"] == "supports"}
+            if kind == "reply" and ident not in supported:
+                raise ValueError("select only a reply supported by your comparison")
+            if kind == "different_action" and supported:
+                raise ValueError("keep the dialogue open while it has a supported reply")
         if kind == "reply" and type(ident) is int and ident in replies:
             return data
         if kind in {"different_action", "uncertain"} and ident is None:
             return data
         raise ValueError("choose a live reply, a different interaction, or uncertainty")
 
-    schema = {"type": "object", "properties": {
+    properties = {}
+    if guide_steps:
+        properties = {
+            "guide_step": {"enum": [None, *guide_refs], "description": "Number of the guide instruction that applies to this question, or null."},
+            "condition_fact": {"enum": [None, *facts], "description": "Confirmed fact that determines the branch of a conditional instruction, or null."},
+            "options": {"type": "array", "minItems": len(replies), "maxItems": len(replies), "items": {
+                "type": "object", "properties": {"reply_id": {"enum": list(replies)},
+                    "verdict": {"enum": ["supports", "contradicts", "unknown"]}},
+                "required": ["reply_id", "verdict"], "additionalProperties": False}},
+        }
+    properties.update({
         "reason": {"type": "string", "minLength": 1,
                    "description": "One sentence naming the current guide step or live evidence that supports the choice."},
         "decision": {"enum": (["reply"] if replies else []) + ["different_action", "uncertain"]},
-        "reply_id": {"enum": [None, *replies]}},
-        "required": ["reason", "decision", "reply_id"], "additionalProperties": False}
-    prompt = ("Decide whether the open conversation can produce the requested in-game effect. "
-              "Use confirmed quest progress and prior dialogue outcomes to locate the current step in the walkthrough. "
-              "Use immediate_objective when supplied. If quest_already_active is true, its acceptance is complete "
-              "even if the walkthrough describes acceptance and a later return visit at the same location. "
-              "Skip guide instructions already completed. On a retry, choose a remaining reply only if its meaning "
-              "or the walkthrough supports it as a plausible continuation of the current objective. Choose a reply "
-              "only when its meaning advances that effect or opens a relevant next stage. A sole reply "
-              "can be irrelevant. Never agree to a purchase, surrender an item, start a fight, accept a quest "
-              "or travel unless it serves the requested effect. When the current replies clearly serve a different "
-              "purpose, choose different_action so the runner can close the conversation and reevaluate the other "
-              "available interactions. Choose uncertain when the evidence is insufficient. "
-              "Write reason first: identify the next unfinished instruction and cite the live reply or other concrete evidence "
-              "that supports your choice. Then write decision and reply_id.\n"
-              + json.dumps({"intent": intent, "npc": dialog.get("npc"), "stage": current, "other_actions": alternatives},
-                           ensure_ascii=False))
-    result = await coordinator.chat_json(account_id, prompt, schema=schema, validate=validate, max_tokens=120)
+        "reply_id": {"enum": [None, *replies]},
+    })
+    schema = {"type": "object", "properties": properties,
+              "required": list(properties), "additionalProperties": False}
+    prompt = ("Which available reply advances the current objective? Compare the live question and its options "
+              "against the applicable walkthrough instruction and confirmed game facts. Use dialogue history to "
+              "find the current step. Skip instructions already completed, including acceptance of an active quest. "
+              "An answer mentioned after 'except', 'avoid', or a negation is disallowed. If instructions allow a "
+              "choice except for a named reply, the other replies fit that instruction. For a conditional answer, "
+              "use the live value to evaluate its condition. Mark it unknown if the value is missing. "
+              "A reply can advance the goal by opening a relevant next stage. Exclude already attempted replies "
+              "from the same failed branch. Prior paths are ordered; a final edge marked as a defeat or no quest "
+              "progress failed, while earlier edges marked advanced reached the next question. Compare the current "
+              "path with those attempts and reconsider the first unresolved choice. "
+              "Only purchase, transfer, fight, accept or travel to serve the objective. "
+              "Choose different_action only on positive evidence this dialogue serves another purpose. "
+              "If evidence is insufficient, choose uncertain. ")
+    if guide_steps:
+        prompt += ("First cite the applicable guide_step and the condition_fact if the guide requires a condition. "
+                   "The guide's wording does not establish that the character meets the condition. "
+                   "A prior reply belongs to its own question. Then classify each available option and write "
+                   "one sentence of evidence before choosing the reply. ")
+    prompt += "\n" + json.dumps({
+        "immediate_objective": intent.get("immediate_objective"),
+        "npc": dialog.get("npc"), "stage": current,
+        "guide_instructions": [{"number": index, "text": text} for index, text in enumerate(guide_steps, start=1)],
+        "confirmed_facts": facts,
+        "confirmed_context": {key: value for key, value in intent.items()
+                              if key not in {"immediate_objective", "guide_steps", "confirmed_facts"}},
+        "other_actions": alternatives,
+    }, ensure_ascii=False)
+    result = await coordinator.chat_json(account_id, prompt, schema=schema, validate=validate,
+                                         max_tokens=260 if guide_steps else 120)
     return validate(result.data)
 
 

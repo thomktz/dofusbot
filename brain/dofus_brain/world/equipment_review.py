@@ -6,6 +6,9 @@ from typing import Any
 # Positive characteristic actions in the game's item-effect protocol.
 BENEFICIAL_ACTIONS = {111, 118, 119, 123, 125, 126}
 TYPE_SLOT = {1: 0, 10: 3, 11: 5, 16: 6, 17: 7, 82: 15}
+COMPANION_ITEM_TYPE = 169
+COMPANION_SLOT = 28
+NATIVE_EQUIP_SLOTS = frozenset({1, COMPANION_SLOT, *TYPE_SLOT.values()})
 
 
 def _bonuses(item: dict[str, Any]) -> dict[int, int] | None:

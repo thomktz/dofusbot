@@ -92,6 +92,20 @@ class PendingAttack:
     started_at: float = field(default_factory=monotonic)
 
 
+def engagement_health(character: dict[str, Any], *, fight_hp_percent: int = 100) -> tuple[bool, str]:
+    hp, hp_max = character.get("hp"), character.get("hp_max")
+    if (type(hp) not in (int, float) or type(hp_max) not in (int, float)
+            or not 0 <= hp <= hp_max or not 0 < hp_max < float("inf")):
+        return False, "waiting for protocol-confirmed health before starting a fight"
+    if fight_hp_percent < 100:
+        if 100 * hp > fight_hp_percent * hp_max:
+            return True, f"character health is protocol-confirmed above {fight_hp_percent}%"
+        return False, f"wait for health above {fight_hp_percent}% ({int(hp)}/{int(hp_max)}) before initiating a fight"
+    if hp < hp_max:
+        return False, f"character is not at full health ({int(hp)}/{int(hp_max)}); wait for protocol-confirmed recovery before fighting"
+    return True, "character health is protocol-confirmed at full"
+
+
 class AttackExecutor:
     def __init__(self) -> None:
         self.pending: PendingAttack | None = None
@@ -99,32 +113,21 @@ class AttackExecutor:
     def status(self) -> dict[str, Any]:
         return {"state": "awaiting_fight_start", "group_id": self.pending.group_id} if self.pending else {"state": "idle"}
 
-    def attack(self, state: WorldState, group_id: int, transport: ManagedTransport) -> None:
+    def attack(self, state: WorldState, group_id: int, transport: ManagedTransport, *, fight_hp_percent: int = 100) -> None:
         if self.pending is not None:
             raise ValueError("previous monster attack is awaiting a fight-start confirmation")
         actor = state.actors.get(int(group_id))
         if actor is None or actor.kind != "monster_group" or not actor.alive or state.fight_phase != "out_of_fight":
             raise ValueError("target is not a live monster group on the current map")
-        ready, reason = self.fight_readiness(state)
+        ready, reason = self.fight_readiness(state, fight_hp_percent=fight_hp_percent)
         if not ready:
             raise ValueError(reason)
         transport.attack_monster(int(group_id))
         self.pending = PendingAttack(int(group_id), state.map_id)
 
     @staticmethod
-    def fight_readiness(state: WorldState) -> tuple[bool, str]:
-        """Return whether it is safe to initiate the next fight.
-
-        Full health must be confirmed before starting another fight. A missing
-        value is unknown, not confirmation that recovery has completed.
-        """
-        hp, hp_max = state.character.get("hp"), state.character.get("hp_max")
-        if (isinstance(hp, bool) or isinstance(hp_max, bool) or not isinstance(hp, (int, float))
-                or not isinstance(hp_max, (int, float)) or hp_max <= 0 or hp < 0 or hp > hp_max):
-            return False, "waiting for protocol-confirmed health before starting a fight"
-        if hp < hp_max:
-            return False, f"character is not at full health ({int(hp)}/{int(hp_max)}); wait for protocol-confirmed recovery before fighting"
-        return True, "character health is protocol-confirmed at full"
+    def fight_readiness(state: WorldState, *, fight_hp_percent: int = 100) -> tuple[bool, str]:
+        return engagement_health(state.character, fight_hp_percent=fight_hp_percent)
 
     def observe(self, state: WorldState) -> dict[str, Any] | None:
         if self.pending is None:

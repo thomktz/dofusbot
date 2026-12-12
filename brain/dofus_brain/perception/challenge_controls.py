@@ -73,7 +73,9 @@ def random_challenge_control(lines) -> tuple[float, float] | None:
     return ((x0 + x1) / 2, (y0 + y1) / 2)
 
 
-def choose_card(controls: dict, proposals: list[dict], reward: str) -> tuple[int, int] | None:
+def choose_card(controls: dict, proposals: list[dict], reward: str, *,
+                standing_coverage: int = 0, enemy_count: int = 0,
+                enemy_can_reach: bool = False, can_reach_enemy_cell: bool = True) -> tuple[int, int] | None:
     """Match visible percentages to protocol proposals; prefer playable bonuses.
 
     Equal percentages are ambiguous, so preserve the proposal order observed
@@ -104,10 +106,18 @@ def choose_card(controls: dict, proposals: list[dict], reward: str) -> tuple[int
                  "intouchable": 0.0, "économe": 6.14, "premier": 4.42, "dernier": 4.28,
                  "tueur à gages": 7.0, "élitiste": 4.5, "imprévisible": 4.83,
                  "focus": 1.33, "blitzkrieg": 0.0, "cruel": 6.14, "ordonné": 6.0,
-                 "deux pour le prix d'un": 0.0, "doume": 2.29,
+                 "deux pour le prix d'un": 1.5, "doume": 2.29,
                  "suis-moi je te fuis, fuis-moi je te suis": .33}
     def value(proposal):
-        handicap = handicaps.get(str(proposal.get("name") or "").casefold(), 3.0)
+        name = str(proposal.get("name") or "").casefold()
+        handicap = handicaps.get(name, 3.0)
+        if enemy_count:
+            if name == "statue" and standing_coverage >= (enemy_count + 1) // 2:
+                handicap = .15
+            elif name == "intouchable" and enemy_can_reach:
+                handicap = 1.5
+            elif name in {"conquérant", "conquerant"} and not can_reach_enemy_cell:
+                handicap = 2.0
         return (100 + int(proposal.get(field) or 0)) / (1 + handicap)
     index = max(range(2), key=lambda i: value(mapped[i]))
     return index, int(mapped[index]["id"])

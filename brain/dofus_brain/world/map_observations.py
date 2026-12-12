@@ -300,6 +300,31 @@ class MapObservationStore:
                   AND json_array_length(p.composition) >= ?
             """, (json.dumps(map_ids), server_id, min_pack_size))}
 
+    def xp_pack_sightings(self, subarea_ids: list[int], level: int, server_id: int | None) -> dict[int, dict]:
+        """Find open-world maps where two- or three-monster packs were seen."""
+        if not subarea_ids or not self.path.exists():
+            return {}
+        with sqlite3.connect(self.path, timeout=5) as db:
+            self._schema(db)
+            rows = db.execute("""
+                SELECT m.subarea_id, m.map_id, m.x, m.y, MAX(p.last_seen)
+                FROM monster_packs p JOIN maps m USING (map_id)
+                WHERE m.subarea_id IN (SELECT value FROM json_each(?))
+                  AND m.world_map = 1
+                  AND (p.server_id = 0 OR p.server_id = ?)
+                  AND p.total_level BETWEEN ? AND ?
+                  AND json_array_length(p.composition) BETWEEN 2 AND 3
+                GROUP BY m.subarea_id, m.map_id
+                ORDER BY MAX(p.last_seen) DESC, m.map_id
+            """, (json.dumps(subarea_ids), server_id, (3 * level + 3) // 4, 2 * level))
+            sightings = {}
+            for subarea_id, map_id, x, y, seen_at in rows:
+                entry = sightings.setdefault(subarea_id, {
+                    "observed_maps": 0, "last_seen": seen_at, "waypoint": {"map_id": map_id, "x": x, "y": y},
+                })
+                entry["observed_maps"] += 1
+            return sightings
+
     def skill_sources(self, skill_id: int, limit: int | None = 12) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []

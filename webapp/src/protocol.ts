@@ -165,7 +165,8 @@ export interface AgentGoalStatus {
       user_min_total_level?: number;
       user_min_pack_size?: number;
       user_max_pack_size?: number;
-      pending_farming_limits?: { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null };
+      fight_hp_percent?: number;
+      pending_farming_limits?: { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null; fight_hp_percent?: number };
       user_total_level_baseline?: number;
       target_level?: number;
       progression?: { phase?: string; start_level?: number; current_level?: number; max_pack_size?: number; max_level_ratio?: number; reason?: string; observations_total?: number; review_error?: string; equipment_recommendations?: Array<{ uid: number; name?: string; reason: string }>; model_review?: { target?: string | null; target_map_id?: number | null; reason: string; next_steps: string[] }; observations?: Array<{ fight_id: string; outcome?: number; hp_loss_fraction?: number | null; duration_seconds?: number | null }> };
@@ -186,6 +187,7 @@ export interface AgentGoalStatus {
       bank_trip?: { stage: "outbound" | "transferring" | "returning"; direction: "deposit" | "withdraw"; origin_map: number; origin_cell: number;
         confirmed: BankTransfer[]; pending_transfer?: BankTransfer; itinerary: { map_hops: number } };
       profession_goal?: { region: string; revision: number; plan?: ProfessionPlan | null };
+      then_professions?: { region: string; revision: number; plan?: ProfessionPlan | null };
       workflow?: { title: string; current_index: number; bank_at_pods?: number | null; steps: Array<{
         id: number; type: string; status: string; region?: string; item_id?: number; quantity?: number; crafted?: number; min_pack_size?: number; pods_percent?: number;
         progress?: {
@@ -354,7 +356,7 @@ export interface ClientPayloads {
   "agent.chat.send": { text: string };
   "agent.challenge_bonus.set": { bonus: "auto" | "xp" | "drop" };
   "farming.wells.set": { enabled: boolean };
-  "agent.farming_limits.set": { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null };
+  "agent.farming_limits.set": { min_level: number | null; max_level: number | null; min_size: number | null; max_size: number | null; fight_hp_percent?: number };
   "agent.farming_composition.set": { excluded: string[] };
   "world.navigate": { target_map_id: number };
   "map.go_to_cell": { cell: number };

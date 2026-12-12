@@ -24,6 +24,7 @@ from ..game.state import Fighter
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 SHAPES = ("single", "cross", "line", "circle", "cone", "perpendicular")
+ASSET_ZONE_SHAPES = {80: "single", 84: "perpendicular", 88: "cross", 67: "circle"}
 EFFECT_KINDS = ("damage", "push", "pull", "ap_remove", "mp_remove", "range_buff", "min_range_buff", "retreat",
                 "teleport", "heal", "survival_beacon")
 SURVIVAL_BEACON_MONSTER_ID = 8348
@@ -88,6 +89,7 @@ class SpellModel:
     spell_id: int | None = None
     initial_cooldown: int = 0
     unmodelled_effects: tuple[int, ...] = ()
+    friendly_damage_zones: tuple[Zone, ...] = ()
 
     @property
     def tracking_key(self) -> str:
@@ -176,6 +178,11 @@ def zone_cells(grid: Grid, caster: int, target: int, zone: Zone) -> list[int]:
     if zone.shape == "single" or n <= 0:
         pass
     elif zone.shape == "circle":
+        if 1 + 2 * n * (n + 1) >= grid.n_cells:
+            # For large radii, test the actual board instead of generating
+            # thousands of off-board points. Preserve the usual (u, v) order.
+            candidates = [(grid.uv(cell), cell) for cell in range(grid.n_cells) if cell != target]
+            return [target, *(cell for (u, v), cell in sorted(candidates) if abs(u - tu) + abs(v - tv) <= n)]
         pts += [(tu + a, tv + b) for a in range(-n, n + 1) for b in range(-n, n + 1)
                 if 0 < abs(a) + abs(b) <= n]
     elif zone.shape == "cross":
@@ -200,6 +207,35 @@ def zone_cells(grid: Grid, caster: int, target: int, zone: Zone) -> list[int]:
         if c is not None and c not in out:
             out.append(c)
     return out
+
+
+def direct_friendly_damage_zones(details: dict) -> tuple[Zone, ...]:
+    """Extract supported, immediate damage zones that can hit another ally."""
+    zones = set()
+    for effect in [*(details.get("effects") or ()), *(details.get("critical_effects") or ())]:
+        if (effect.get("action_id") not in {96, 97, 98, 99, 100}
+                or effect.get("triggers") not in (None, "", "I") or effect.get("delay")):
+            continue
+        mask = {token.strip() for token in (effect.get("target_mask") or "").split(",")} - {""}
+        # "a" covers allies and "g" covers allies other than the caster.
+        # Leave conditional effects to the combat worker's simulation.
+        if mask and (not mask & {"a", "g"} or any(
+                len(token) != 1 or token in {"P", "T", "U"} for token in mask)):
+            continue
+        raw_zone = effect.get("zone") or {}
+        shape = ASSET_ZONE_SHAPES.get(raw_zone.get("shape"))
+        size = raw_zone.get("param1")
+        if shape is not None and type(size) is int and size >= 0 and not raw_zone.get("param2"):
+            zones.add(Zone(shape, 0 if shape == "single" else size))
+    return tuple(sorted(zones, key=lambda zone: (zone.shape, zone.size)))
+
+
+def hits_friendly_damage_zone(grid: Grid, caster: int, target: int, spell: SpellModel, ally_cells) -> bool:
+    if not spell.friendly_damage_zones:
+        return False
+    allies = set(ally_cells) - {caster}
+    return bool(allies) and any(allies.intersection(zone_cells(grid, caster, target, zone))
+                                for zone in spell.friendly_damage_zones)
 
 
 def is_diagonal(grid: Grid, src: int, dst: int) -> bool:

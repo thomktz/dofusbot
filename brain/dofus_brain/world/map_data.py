@@ -14,7 +14,7 @@ import re
 import struct
 import threading
 import unicodedata
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -608,6 +608,7 @@ class GameDataProvider:
         self.data_dir = Path(data_dir) if data_dir else content / "Data"
         self.i18n_path = Path(i18n_path) if i18n_path else content / "I18n" / "fr.bin"
         self._tables: dict[str, dict[int, dict]] = {}
+        self._item_effect_bounds: dict[int, dict[int, int]] = {}
         self._i18n: dict[int, str] | None = None
         self._data_lock = threading.RLock()
         self._region_cache: dict[str, dict[str, Any]] = {}
@@ -635,10 +636,27 @@ class GameDataProvider:
                 data = refs.get(ref.get("rid"), {}) if isinstance(ref, dict) else {}
                 if isinstance(data, dict):
                     out[int(ident)] = data
+                    if stem == "items" and data.get("possibleEffects"):
+                        bounds = {}
+                        for effect in data["possibleEffects"]:
+                            if not isinstance(effect, dict):
+                                continue
+                            values = refs.get(effect.get("rid"), {})
+                            if type(action := values.get("actionId")) is int:
+                                bounds[action] = max(bounds.get(action, 0), *(
+                                    values.get(field) or 0 for field in ("diceNum", "diceSide", "value")))
+                        self._item_effect_bounds[int(ident)] = bounds
         except (OSError, ValueError, TypeError, AttributeError, StopIteration):
             pass
         self._tables[stem] = out
         return out
+
+    def item_effect_actions(self, item_id: int) -> tuple[int, ...]:
+        return tuple(self.item_effect_bounds(item_id))
+
+    def item_effect_bounds(self, item_id: int) -> dict[int, int]:
+        self._table("items")
+        return self._item_effect_bounds.get(item_id, {})
 
     def _texts(self) -> dict[int, str]:
         with self._data_lock:
@@ -747,7 +765,16 @@ class GameDataProvider:
                    if map_id in (dungeon.get("mapIds") or ()) and monster_id in (dungeon.get("bosses") or ())]
         if len(matches) != 1:
             return None
-        dungeon = matches[0]
+        return self._dungeon_info(matches[0])
+
+    def dungeon_named(self, name: str) -> dict | None:
+        texts = self._texts()
+        key = norm(name)
+        matches = [dungeon for dungeon in self._table("dungeons").values()
+                   if norm(texts.get(dungeon.get("nameId"), "")) == key]
+        return self._dungeon_info(matches[0]) if len(matches) == 1 else None
+
+    def _dungeon_info(self, dungeon: dict) -> dict:
         return {"id": dungeon["id"], "name": self._texts().get(dungeon["nameId"]),
                 "entrance": dungeon["entranceMapId"], "exit": dungeon["exitMapId"],
                 "rooms": dungeon["mapIds"], "keys": dungeon.get("requiredObjects") or [],
@@ -849,6 +876,24 @@ class GameDataProvider:
             "area_name": self._texts().get(int(area["nameId"])) if area.get("nameId") is not None else None,
         }
 
+    def rank_zone_bonuses(self, modifiers: dict[int | str, int], min_level: int, max_level: int,
+                          include_dungeons: bool = False) -> list[dict]:
+        """Join a server bonus snapshot to the installed subareas."""
+        subareas = self._table("subareas")
+        zones = []
+        for raw_id, percent in modifiers.items():
+            ident = int(raw_id)
+            data = subareas.get(ident, {})
+            level = data.get("level")
+            dungeon = (data.get("dungeonId") or 0) > 0
+            if level is None or not min_level <= level <= max_level or (dungeon and not include_dungeons):
+                continue
+            labels = self.subarea_info(ident)
+            if labels["subarea_name"]:
+                zones.append({"subarea_id": ident, "level": level, "bonus_percent": percent,
+                              "dungeon": dungeon, **labels})
+        return sorted(zones, key=lambda zone: (-zone["bonus_percent"], norm(zone["subarea_name"]), zone["subarea_id"]))
+
     def region_scope(self, label: str) -> dict[str, Any]:
         """Resolve once per normalized name and return a private result."""
         key = norm(str(label or ""))
@@ -929,6 +974,10 @@ class GameDataProvider:
             if details.get("ap_cost") is not None:
                 results.append(details)
         return tuple(results)
+
+    def companion_name(self, companion_id: int) -> str | None:
+        name_id = self._table("companions").get(companion_id, {}).get("nameId")
+        return self._texts().get(name_id) if name_id is not None else None
 
     def spell_info(self, spell_id: int, level: int | None = None) -> dict:
         spell = self._table("spells").get(int(spell_id), {})
@@ -1096,6 +1145,21 @@ class GameDataProvider:
             "start_criterion": quest.get("startCriterion") or "",
             "start_positions": list(quest.get("startPosition") or []),
         }
+
+    def character_appearance_gender(self, character: dict) -> str | None:
+        """Resolve the installed breed's distinct base skins from the selected character look."""
+        breed_id = character.get("breed_id")
+        if type(breed_id) is not int or not character.get("appearance_skins"):
+            return None
+        breed = self._table("breeds").get(breed_id, {})
+        skins = set(character["appearance_skins"])
+        matches = []
+        for gender, field in (("male", "maleLook"), ("female", "femaleLook")):
+            look = (breed.get(field) or "").split("|")
+            if len(look) > 1 and (base := {int(value) for value in look[1].split(",") if value.isdecimal()}):
+                if base <= skins:
+                    matches.append(gender)
+        return matches[0] if len(matches) == 1 else None
 
     def character_breed_from_spells(self, spells: list[dict]) -> int | None:
         """Use live class-exclusive spells to identify the character's breed."""
@@ -1469,6 +1533,19 @@ class GameDataProvider:
                 "skill_id": recipe.get("skillId"),
                 "level": recipe.get("resultLevel"), "ingredients": ingredients}
 
+    def recipe_output_for_ingredients(self, skill_id: int, ingredients: dict[int, int]) -> int | None:
+        """Resolve a workshop's exact ingredient quantities to a unique output."""
+        outputs = []
+        for gid, recipe in self._table("recipes").items():
+            if recipe.get("skillId") != skill_id:
+                continue
+            quantities: Counter[int] = Counter()
+            for item, amount in zip(recipe.get("ingredientIds") or (), recipe.get("quantities") or ()):
+                quantities[item] += amount
+            if quantities == ingredients:
+                outputs.append(gid)
+        return outputs[0] if len(outputs) == 1 else None
+
     def gathering_requirements(self, item_ids: set[int]) -> dict[int, set[tuple[int, int]]]:
         requirements: dict[int, set[tuple[int, int]]] = {}
         for skill in self._table("skills").values():
@@ -1546,9 +1623,20 @@ class GameDataProvider:
         """Return the installed recipes and gathering unlocks used by the optimizer."""
         cached = getattr(self, "_profession_catalog", None)
         if cached is None:
-            recipes = [recipe for gid in self._table("recipes")
-                       if (recipe := self.recipe_info(gid))
-                       and all(type(recipe.get(key)) is int for key in ("job_id", "skill_id", "level"))]
+            items, types = self._table("items"), self._table("itemtypes")
+            recipes = []
+            for gid in self._table("recipes"):
+                item = items.get(gid) or {}
+                if (item.get("craftConditionalCriterion")
+                        or item.get("craftFeasibleCriterion") not in (None, "", "SC!5|ST!5")):
+                    continue
+                recipe = self.recipe_info(gid)
+                if not recipe or not all(type(recipe.get(key)) is int for key in ("job_id", "skill_id", "level")):
+                    continue
+                ratio = item.get("craftXpRatio", -1)
+                if ratio < 0:
+                    ratio = types.get(item.get("typeId"), {}).get("craftXpRatio", -1)
+                recipes.append({**recipe, "xp_ratio": 100 if ratio < 0 else ratio})
             gather_ids = {row["gatheredRessourceItem"] for row in self._table("skills").values()
                           if type(row.get("gatheredRessourceItem")) is int and row["gatheredRessourceItem"] > 0}
             cached = recipes, self.gathering_requirements(gather_ids)

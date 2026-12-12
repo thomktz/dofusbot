@@ -16,6 +16,7 @@ import json
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 from typing import Callable
 
 from ..game.grid import Grid
@@ -150,7 +151,7 @@ class MonsterBook:
 
 def _spell_threat(grid: Grid, enemy: Fighter, player: Fighter, spells: tuple[SpellModel, ...],
                   reach: dict[int, int], targets: list[int], occupied: set[int],
-                  sight: set[int], blocked: set[int], observed: float, mp: int) -> dict[int, float]:
+                  sight: set[int], blocked: set[int], observed: float, mp: int, deadline: float) -> dict[int, float]:
     budget = enemy.pa
     bonus_range = int(enemy.characteristics.get("range", 0))
     resist = {element: player.characteristics.get(f"{element}_resistance") for element in ELEMENTS}
@@ -173,31 +174,45 @@ def _spell_threat(grid: Grid, enemy: Fighter, player: Fighter, spells: tuple[Spe
         return totals[-1]
 
     push_spell = [any(effect.kind == "push" for effect in spell.effects) for spell in spells]
+    cast_radii = [max(spell.targeting.min_range, spell.targeting.max_range
+                      + (bonus_range if spell.targeting.boostable else 0)) for spell in spells]
+
+    @lru_cache(maxsize=None)
+    def cast_centers(origin: int, radius: int) -> list[int]:
+        return zone_cells(grid, origin, origin, Zone("circle", radius))
+
     direct_damage: dict[tuple[int, bool], float] = {}
     result = {}
     for cell in targets:
         victim = replace(player, cell=cell, team="enemy")
         actors = (occupied - {enemy.cell}) | {cell}
-        # A cast can hit the player from an adjacent target tile or be centered
-        # on the caster. Enumerate centers around the player for area attacks.
-        centers = [zone_cells(grid, cell, cell, Zone("circle", spell.zone.size))
-                   if spell.zone.size else [cell] for spell in spells]
+        # A useful center is within both the caster's range and the victim's
+        # splash radius. Enumerate the smaller disk. A self-cast with a huge
+        # area needs only one center per casting position.
+        centers = [None if radius < spell.zone.size else cast_centers(cell, spell.zone.size)
+                   for spell, radius in zip(spells, cast_radii)]
         best = 0.0
         threatened = False
         origins = grid.reachable(enemy.cell, mp, blocked, actors) if cell in reach else reach
         for origin in origins:
+            if monotonic() >= deadline:
+                raise TimeoutError("combat threat evaluation reached the planning deadline")
             caster = replace(enemy, cell=origin, team="ally")
             cast_occupied = actors | {origin}
             values = []
-            for index, (spell, options) in enumerate(zip(spells, centers)):
+            for index, (spell, victim_centers) in enumerate(zip(spells, centers)):
                 damage = 0.0
+                options = (cast_centers(origin, cast_radii[index]) if victim_centers is None
+                           else victim_centers)
                 for center in options:
+                    if victim_centers is None and grid.distance(center, cell) > spell.zone.size:
+                        continue
                     if center in blocked and center not in cast_occupied:
                         continue
                     if not can_target(grid, spell, origin, center, sight | cast_occupied, cast_occupied,
                                       stat_range=bonus_range):
                         continue
-                    if spell.zone.size and cell not in zone_cells(grid, origin, center, spell.zone):
+                    if spell.zone.size and spell.zone.shape != "circle" and cell not in zone_cells(grid, origin, center, spell.zone):
                         continue
                     threatened = True
                     key = (index, grid.distance(origin, cell) <= 1)
@@ -233,13 +248,16 @@ class ThreatMap:
     @classmethod
     def build(cls, grid: Grid, enemies: list[Fighter], blocked: set[int], occupied: set[int],
               book: MonsterBook | None = None, cells: list[int] | None = None,
-              los_blocked: list[int] | None = None, player: Fighter | None = None) -> "ThreatMap":
+              los_blocked: list[int] | None = None, player: Fighter | None = None,
+              deadline: float = float("inf")) -> "ThreatMap":
         book = book or MonsterBook()
         targets = cells if cells is not None else list(range(grid.n_cells))
         sight = set(los_blocked) if los_blocked is not None else set(blocked)
         blockers = sight | occupied
         by_enemy: dict[str, dict[int, float]] = {}
         for e in enemies:
+            if monotonic() >= deadline:
+                raise TimeoutError("combat threat evaluation reached the planning deadline")
             if e.cell is None or (e.hp is not None and e.hp <= 0):
                 continue
             observed = float(e.characteristics.get("observed_turn_damage") or 0)
@@ -253,13 +271,15 @@ class ThreatMap:
             spells = book.spells(e) if player is not None else ()
             if spells:
                 by_enemy[e.id] = _spell_threat(grid, e, player, spells, reach, targets,
-                                               occupied, sight, blocked, observed, mp)
+                                               occupied, sight, blocked, observed, mp, deadline)
                 continue
             atk = book.attack(e.name)
             lo, hi = int(atk["min_range"]), int(atk["max_range"])
             dmg = max(float(atk["damage"]), observed)
             m: dict[int, float] = {}
             for c in targets:
+                if monotonic() >= deadline:
+                    raise TimeoutError("combat threat evaluation reached the planning deadline")
                 for r in reach:
                     if lo <= grid.distance(r, c) <= hi and (
                             not atk.get("los", True) or grid.has_los(r, c, blockers - {r, c, e.cell})):

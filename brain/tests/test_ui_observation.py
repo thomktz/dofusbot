@@ -31,6 +31,21 @@ def test_release_notice_controls_require_a_centered_title_and_body():
     assert release_notice_button_region([{**title, "text": "Confirmer la mise en vente"}, *body], 1153, 959) is None
 
 
+def test_information_dialog_requires_an_unambiguous_centered_dismiss_button():
+    from dofus_brain.world.ui_observation import information_dialog_dismiss_button
+
+    title = {"text": "Information", "box": [520, 390, 612, 410]}
+    body = {"text": "Vous avez reçu un nouveau message.", "box": [410, 454, 710, 472]}
+    button = {"text": "OK", "box": [554, 500, 582, 516]}
+    lines = [title, body, button]
+    assert information_dialog_dismiss_button(lines, 1153, 959) == (568, 508)
+    assert information_dialog_dismiss_button([title, button], 1153, 959) is None
+    assert information_dialog_dismiss_button(
+        [*lines, {"text": "Annuler", "box": [417, 500, 480, 516]}], 1153, 959) is None
+    assert information_dialog_dismiss_button(
+        [{**title, "box": [25, 390, 117, 410]}, body, button], 1153, 959) is None
+
+
 def test_tracker_objective_text_cannot_masquerade_as_a_modal_control():
     heading = {"text": "QUÊTES SUIVIES (7)", "box": [35, 101, 140, 113]}
     tracker = {"text": "Aller voir Didier Jean", "box": [20, 404, 190, 416]}
@@ -374,3 +389,15 @@ def test_menu_detection_uses_observed_labels_when_one_word_is_misread():
     assert escape_dismissible_overlay(player) == "player menu"
     assert escape_dismissible_overlay(main) == "main menu"
     assert escape_dismissible_overlay(player[1:]) is None
+def test_clear_roleplay_hud_identifies_the_live_map_and_rejects_centered_panels():
+    from dofus_brain.world.ui_observation import clear_roleplay_hud
+
+    lines = [
+        {"text": "Astrub (Cité d’Astrub)", "box": [4, 25, 194, 44]},
+        {"text": "4, -19 · Niveau 10", "box": [4, 47, 150, 66]},
+        {"text": "Mini-carte", "box": [900, 840, 990, 860]},
+    ]
+    assert clear_roleplay_hud(lines, 1100, 960, (4, -19))
+    assert not clear_roleplay_hud(lines, 1100, 960, (4, -18))
+    popup = {"text": "Unknown message", "box": [420, 400, 690, 450]}
+    assert not clear_roleplay_hud(lines + [popup], 1100, 960, (4, -19))

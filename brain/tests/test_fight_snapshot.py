@@ -411,13 +411,13 @@ def test_recorded_position_exchanges_update_the_player_and_each_flame():
     from dofus_brain.world.state import WorldState
 
     raw_exchanges = [
-        "220d08df82f0c7ed0210d40218f302b00108a002fcffffffffffffffff01",
-        "220d08df82f0c7ed0210f302188f03b00108a002fbffffffffffffffff01",
-        "220d08df82f0c7ed02108f0318a903b00108a002faffffffffffffffff01",
+        "220d0894b4e4f4cb0310d40218f302b00108a002fcffffffffffffffff01",
+        "220d0894b4e4f4cb0310f302188f03b00108a002fbffffffffffffffff01",
+        "220d0894b4e4f4cb03108f0318a903b00108a002faffffffffffffffff01",
     ]
     events = _fight_events(_event("kjp", _scalar(1, 1)) + b"".join(
         _event("jsq", bytes.fromhex(raw)) for raw in raw_exchanges))
-    expected_cells = {98129674591: 425, -4: 340, -5: 371, -6: 399}
+    expected_cells = {123456789012: 425, -4: 340, -5: 371, -6: 399}
     fight = _fight_snapshot(events, [], [], 207753736)
     assert {fighter["id"]: fighter["cell"] for fighter in fight["fighters"]} == expected_cells
     state = WorldState.from_scan({"fight": {"active": True, "map_id": 207753736}, "fight_events": events})

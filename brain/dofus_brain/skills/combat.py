@@ -20,8 +20,11 @@ from dataclasses import dataclass, field, replace
 
 from ..game.grid import Grid
 from ..game.state import Fighter, FightState
-from .spellmodel import CastValue, SpellModel, SURVIVAL_BEACON_MONSTER_ID, can_target, evaluate_cast, zone_cells
+from .spellmodel import (CastValue, SpellModel, SURVIVAL_BEACON_MONSTER_ID, Zone, can_target, evaluate_cast,
+                         hits_friendly_damage_zone, zone_cells)
 from .threat import MonsterBook, ThreatMap
+
+LIVE_PLANNING_SECONDS = 0.60
 
 
 def observed_spell_history(events: list[dict], actor_id: int, spells: list[SpellModel]) -> tuple[dict, dict]:
@@ -51,6 +54,29 @@ def observed_spell_history(events: list[dict], actor_id: int, spells: list[Spell
     return turn, fight
 
 
+def confirmed_target_casts(events: list[dict], actor_id: int, native_targets: dict[int, str | None]) -> dict[tuple[int, str], int]:
+    """Count casts on the selected actor, rather than damage to AoE victims."""
+    counts: dict[tuple[int, str], int] = {}
+    for event in reversed(events):
+        kind = event.get("kind")
+        if kind == "turn_marker":
+            return counts if event.get("actor_id") == actor_id else {}
+        if kind in {"turn_end", "context_creation", "fight_result"}:
+            break
+        if event.get("source_id") != actor_id or type(event.get("spell_id")) is not int:
+            continue
+        offset = event.get("offset")
+        if kind != "spell_cast" and not (kind == "spell_effect_trigger" and offset in native_targets):
+            continue
+        target = event.get("target_id")
+        if target is None:
+            target = native_targets.get(offset)
+        if target is not None:
+            key = (event["spell_id"], str(target))
+            counts[key] = counts.get(key, 0) + 1
+    return {}
+
+
 def observed_turn_start(events: list[dict], actor_id: int) -> int | None:
     """Return the protocol-confirmed cell at the current player's turn start."""
     cell = start = None
@@ -73,6 +99,32 @@ def observed_turn_start(events: list[dict], actor_id: int) -> int | None:
         elif kind == "turn_end" and owner == actor_id:
             start = None
     return start
+
+
+def observed_turn_point_gains(events: list[dict], actor_id: int, turn: int) -> dict[str, int]:
+    """Track increases reported by the server since this actor's turn began."""
+    updates = []
+    for event in reversed(events):
+        kind = event.get("kind")
+        if kind == "turn_marker":
+            if event.get("actor_id") == actor_id and event.get("turn") == turn:
+                break
+            return {}
+        if kind in {"turn_end", "context_creation", "fight_result"}:
+            return {}
+        if kind == "fighter_stats_update" and event.get("actor_id") == actor_id:
+            updates.append(event)
+    else:
+        return {}
+    gains = {"pa": 0, "pm": 0}
+    previous: dict[str, int] = {}
+    for event in reversed(updates):
+        for point in gains:
+            current = event.get(f"{point}_current")
+            if type(current) is int and current >= 0:
+                gains[point] += max(0, current - previous.get(point, current))
+                previous[point] = current
+    return gains
 
 
 def observed_challenge_history(events: list[dict], actor_id: int, grid: Grid) -> dict:
@@ -132,10 +184,10 @@ def observed_challenge_history(events: list[dict], actor_id: int, grid: Grid) ->
                 attacked_turn.add(int(target))
             if target == actor_id and source is not None and source != actor_id:
                 hurt_by.add(int(source))
-        elif kind == "death":
+        elif kind in {"death", "action_effect"}:
             dead = event.get("dead_id")
             if dead is not None:
-                if owner == actor_id and event.get("source_id") == actor_id:
+                if owner == actor_id and event.get("source_id") == actor_id and int(dead) not in killed_turn:
                     killed_turn.append(int(dead))
                     if int(dead) in positions:
                         killed_cells.append(positions[int(dead)])
@@ -216,6 +268,10 @@ def challenge_spell_cost(challenges: list[dict], casts: list["PlannedCast"],
             alive = {str(e.id) for e in fight.enemies() if e.hp is None or e.hp > 0}
             if name == "dernier":
                 broken = bool(killed & targets and alive - killed - targets)
+            elif name in {"tueur à gages", "tueur a gages"}:
+                # Only this target is currently designated. A kill advances
+                # the designation by a subsequent packet, not by prediction.
+                broken = bool(killed - targets)
             else:
                 broken = bool(killed - targets and alive & targets and not killed & targets)
         elif name in {"élémentaire", "elementaire"} and spellbook is not None:
@@ -299,16 +355,14 @@ def challenge_position_cost(challenges: list[dict], cell: int, enemies: list[Fig
                             turn_number: int | None = None, killed_cells: list[int] | None = None) -> float:
     """Cost of violating a supported end-of-turn position condition."""
     cells = [e.cell for e in enemies if e.cell is not None and (e.hp is None or e.hp > 0)]
-    # Live recordings show Zombie/Nomade are checked even when the final
-    # attack ends the fight. Other positional challenges retain their usual
-    # end-of-turn check only while enemies remain.
+    # These conditions still apply when a final cast ends the fight.
     adjacent = any(grid.distance(cell, target) == 1 for target in cells)
     cost = 0.0
     for challenge in challenges:
         if challenge.get("state") != 2 or challenge.get("success") is not None:
             continue
         name = str(challenge.get("name") or "").casefold()
-        if not cells and name not in {"zombie", "nomade"}:
+        if not cells and name not in {"zombie", "nomade", "statue"}:
             continue
         broken = (name == "prudent" and adjacent) or (name == "hardi" and not adjacent)
         if name == "statue" and turn_start is not None:
@@ -362,9 +416,15 @@ class TurnPlan:
     danger: float = 0.0
 
 
+def cast_would_damage_ally(grid: Grid, cast: PlannedCast, me: Fighter, fighters: list[Fighter]) -> bool:
+    return me.cell is not None and hits_friendly_damage_zone(grid, me.cell, cast.target_cell, cast.spell, (
+        fighter.cell for fighter in fighters if fighter.team == "ally" and (fighter.hp is None or fighter.hp > 0)
+    ))
+
+
 def live_cast_target_valid(grid: Grid, cast: PlannedCast, me: Fighter, fighters: list[Fighter]) -> bool:
     """Validate enemy shots and explicitly modelled self-buffs separately."""
-    if me.cell is None:
+    if me.cell is None or cast_would_damage_ally(grid, cast, me, fighters):
         return False
     if cast.spell.survival_beacon:
         return not cast.target_id and not any(
@@ -417,7 +477,8 @@ class TurnSolver:
      # -- cast options from one cell
     def _options(self, me: Fighter, cell: int, fight: FightState, blocked: set[int], occupied: set[int],
                  range_bonus: int, refused: set, usable: list[SpellModel], min_bonus: int = 0,
-                 focus: str | None = None) -> list[PlannedCast]:
+                 focus: str | None = None, *, enemy_cells_only: bool = False,
+                 per_target_used: dict | None = None) -> list[PlannedCast]:
         caster = Fighter(me.id, me.name, me.team, True, cell, me.hp, me.hp_max,
                          characteristics=me.characteristics)
         fighters = [caster if f.is_self else f for f in fight.fighters]
@@ -434,9 +495,8 @@ class TurnSolver:
             cand: set[int] = set()
             for e in enemies:
                 cand.add(e.cell)  # type: ignore[arg-type]
-                if sp.zone.size > 0:
-                    cand |= {c for c in range(self.grid.n_cells)
-                             if self.grid.distance(c, e.cell) <= sp.zone.size}  # type: ignore[arg-type]
+                if sp.zone.size > 0 and not enemy_cells_only:
+                    cand.update(zone_cells(self.grid, e.cell, e.cell, Zone("circle", sp.zone.size)))
             opts = []
             for t in cand:
                 if targetable is not None and t not in targetable:
@@ -444,18 +504,76 @@ class TurnSolver:
                 if (sp.name, t) in refused or not can_target(self.grid, sp, cell, t, blockers, occ, range_bonus, min_bonus,
                                                              int(me.characteristics.get("range", 0))):
                     continue
+                main = next((f.id for f in fighters if f.cell == t and (f.hp is None or f.hp > 0)), "")
+                if per_target_used and per_target_used.get((sp.tracking_key, main or t), 0) >= sp.per_target:
+                    continue
+                candidate = PlannedCast(sp, t, main, 0)
+                if not live_cast_target_valid(self.grid, candidate, caster, fighters):
+                    continue
                 v = evaluate_cast(self.grid, sp, caster, t, fighters, blocked, self.book.resist, self.level)
                 if not self._apply_hit_exchange(v, caster, fighters):
                     continue
                 if not v.damage and not v.ap_removed and not v.mp_removed and not v.pushed_to and v.caster_to is None:
                     continue
-                main = next((f.id for f in fighters if f.cell == t), "")
                 opts.append(PlannedCast(sp, t, main, v.total_enemy_damage(), v))
             opts.sort(key=lambda o: -(o.damage + self.w["mp"] * sum(o.value.mp_removed.values())
                                       + (self.w["focus"] - 1) * sum(o.value.damage.get(actor, 0)
                                                                    for actor in priority_ids)))
             out += opts[: self.options_per_spell]
         return out
+
+    def _timeout_plan(self, fight, me, enemies, reach, blocked, occupied, pa, used, per_target_used,
+                      range_bonus, min_range_bonus, refused, focus, *, position_only):
+        """Find one legal action without constructing an enemy threat map."""
+        spells = [] if position_only else [spell for spell in self.spells
+                  if spell.offensive and spell.pa <= pa and used.get(spell.tracking_key, 0) < spell.per_turn]
+        enemy_cells = [enemy.cell for enemy in enemies if enemy.hp is None or enemy.hp > 0]
+        if not enemy_cells:
+            return TurnPlan(None, why="no living enemy remains")
+        max_range = max((spell.targeting.max_range for spell in self.spells if spell.offensive), default=1)
+        desired = 1 if self.role == "melee" else max(2, max_range - 1)
+
+        def position_key(cell):
+            distances = [self.grid.distance(cell, enemy) for enemy in enemy_cells]
+            nearest = min(distances)
+            return (sum(distance == 1 for distance in distances) if self.role == "ranged" else 0,
+                    abs(nearest - desired), reach[cell], cell)
+
+        def best_shot(cell, *, enemy_cells_only):
+            options = self._options(me, cell, fight, blocked, occupied, range_bonus, refused, spells,
+                                    min_range_bonus, focus, enemy_cells_only=enemy_cells_only,
+                                    per_target_used=per_target_used)
+            return max(options, key=lambda cast: self._score([cast], fight, cell, focus)[0], default=None)
+
+        shot = best_shot(me.cell, enemy_cells_only=False)
+        if shot:
+            return TurnPlan(None, [shot], why="planning timeout · legal shot", end_cell=me.cell)
+        alternatives = sorted((cell for cell in reach if cell != me.cell), key=position_key)
+        for cell in alternatives[:3]:
+            if best_shot(cell, enemy_cells_only=True):
+                return TurnPlan(cell, why="planning timeout · move into firing position", end_cell=cell)
+        if alternatives:
+            cell = alternatives[0]
+            return TurnPlan(cell, why="planning timeout · reposition using confirmed terrain", end_cell=cell)
+        return TurnPlan(None, why="planning timeout · no legal fallback attack or move")
+
+    def standing_challenge_coverage(self, fight: FightState, pa: int) -> int:
+        """Count enemies the opening spell bar can hit without a move."""
+        me = fight.me()
+        if me is None or me.cell is None:
+            return 0
+        blocked = set(fight.blocked_cells)
+        occupied = {fighter.cell for fighter in fight.fighters if not fighter.is_self and fighter.cell is not None}
+        buffs = [spell for spell in self.spells if spell.range_buff > 0 and spell.pa < pa]
+        reachable_enemies = set()
+        for buff in [None, *buffs]:
+            cost = buff.pa if buff else 0
+            spells = [spell for spell in self.spells if spell.offensive and spell.pa <= pa - cost]
+            for option in self._options(me, me.cell, fight, blocked, occupied,
+                                        buff.range_buff if buff else 0, set(), spells,
+                                        buff.min_range_buff if buff else 0):
+                reachable_enemies.update(enemy for enemy, damage in option.value.damage.items() if damage > 0)
+        return len(reachable_enemies)
 
     def _simulate_displacement_sequence(self, seq: list[PlannedCast], fight: FightState, me_cell: int,
                                         blocked: set[int], range_bonus: int, min_bonus: int,
@@ -478,6 +596,9 @@ class TurnSolver:
             if ((original.spell.name, destination) in refused or caster.cell is None
                     or not can_target(self.grid, original.spell, caster.cell, destination, sight | occupied, occupied,
                                       range_bonus, min_bonus, int(caster.characteristics.get("range", 0)))):
+                return None
+            if cast_would_damage_ally(self.grid, PlannedCast(original.spell, destination, original.target_id, 0),
+                                     caster, fighters):
                 return None
             value = evaluate_cast(self.grid, original.spell, caster, destination, fighters, blocked,
                                   self.book.resist, self.level)
@@ -572,11 +693,14 @@ class TurnSolver:
              focus: str | None = None, style: str = "aggressive", challenges: list[dict] | None = None,
              used_fight: dict | None = None, challenge_reward: str = "auto",
              challenge_used_turn: dict | None = None, challenge_turn_start: int | None = None,
-             challenge_history: dict | None = None, challenge_turn_number: int | None = None) -> TurnPlan:
+             challenge_history: dict | None = None, challenge_turn_number: int | None = None,
+             position_only: bool = False) -> TurnPlan:
         me = fight.me()
         deadline = time.monotonic() + self.planning_budget if self.planning_budget is not None else float("inf")
         if me is None or me.cell is None:
             return TurnPlan(None, why="own fighter not found")
+        if position_only and pm <= 0:
+            return TurnPlan(None, why="no movement points left", end_cell=me.cell)
         used = used or {}
         used_fight = used_fight or {}
         challenges = challenges or []
@@ -591,6 +715,8 @@ class TurnSolver:
                             if f.cell is not None and not f.is_self and f.team == "unknown"}
         occupied = {f.cell for f in fight.fighters if f.cell is not None and not f.is_self}
         blocked = set(fight.blocked_cells)
+        if position_only and fight.targetable_cells is not None:
+            blocked.update(set(range(self.grid.n_cells)) - set(fight.targetable_cells))
         sight = set(fight.los_blocked_cells) if fight.los_blocked_cells is not None else blocked
         wounded = me.hp is not None and me.hp_max is not None and 0 < me.hp <= .65 * me.hp_max
         beacons = {f.cell for f in fight.fighters if f.team == "ally" and f.cell is not None
@@ -599,6 +725,11 @@ class TurnSolver:
         reach = self.grid.reachable(me.cell, max(0, pm), blocked, occupied,
                                     tacklers={int(e.cell) for e in enemies if e.cell is not None} | unknown_tacklers)
         reach = {cell: steps for cell, steps in reach.items() if not steps or cell not in refused_moves}
+        def on_timeout():
+            return self._timeout_plan(fight, me, enemies, reach, blocked, occupied, pa, used,
+                                      per_target_used, range_bonus, min_range_bonus, refused, focus,
+                                      position_only=position_only)
+
         threat_cache: dict[tuple, tuple[set[int], ThreatMap]] = {}
 
         def threats(living: list[Fighter], blockers: set[int], destinations) -> ThreatMap:
@@ -609,16 +740,41 @@ class TurnSolver:
             missing = set(destinations) - seen
             if missing:
                 new = ThreatMap.build(self.grid, living, blocked, blockers, self.book, sorted(missing),
-                                      los_blocked=fight.los_blocked_cells, player=me)
+                                      los_blocked=fight.los_blocked_cells, player=me, deadline=deadline)
                 seen.update(missing)
                 cached.danger.update(new.danger)
                 for enemy_id, damage in new.by_enemy.items():
                     cached.by_enemy.setdefault(enemy_id, {}).update(damage)
             return cached
 
-        threat = threats(enemies, occupied, reach)
+        try:
+            threat = threats(enemies, occupied, reach)
+        except TimeoutError:
+            return on_timeout()
+        if position_only:
+            enemy_cells = {e.cell for e in enemies} | unknown_tacklers
+
+            def position_key(cell: int):
+                danger = threat[cell]
+                distance = min((self.grid.distance(cell, enemy) for enemy in enemy_cells), default=self.grid.n_cells)
+                challenge_cost = challenge_position_cost(
+                    challenges, cell, enemies, self.grid, challenge_reward, blocked=blocked,
+                    los_blocked=set(sight) | occupied, turn_start=challenge_turn_start,
+                    walked=challenge_history.get("walked"), planned_walk=reach[cell], available_pm=pm,
+                    turn_number=challenge_turn_number, killed_cells=challenge_history.get("killed_cells"),
+                )
+                return (me.hp is not None and danger >= me.hp, distance == 1,
+                        danger + _position_penalty(challenge_cost, danger, me.hp, 0),
+                        -distance if danger > 0 else 0, reach[cell], cell)
+
+            end = min(reach, key=position_key)
+            why = f"finish at range; estimated incoming damage {threat[me.cell]:.0f} → {threat[end]:.0f}"
+            return TurnPlan(end if end != me.cell else None, why=why, end_cell=end, danger=threat[end])
         active_names = {str(c.get("name") or "").casefold() for c in challenges
                         if c.get("state") == 2 and c.get("success") is None}
+        prefer_challenges = bool(active_names) and challenge_reward in {"drop", "xp"}
+        returning_for_statue = ("statue" in active_names and challenge_turn_start in reach
+                                and challenge_turn_start != me.cell)
         walked = challenge_history.get("walked")
         # A healthy ranged fighter can afford a one-cell turn. Cap the
         # actual walk in both halves of the plan so a safe multi-cell route
@@ -637,12 +793,6 @@ class TurnSolver:
         buffs = [s for s in usable if s.range_buff > 0 and s.pa <= pa and (s.name, me.cell) not in refused]
         max_r = max((s.targeting.max_range for s in usable if s.offensive), default=1)
 
-        # A human ranged player takes a clean shot that is available *now*
-        # before using MP.  Moving first was the reason the old global search
-        # could walk past a target or burn a turn on a less useful setup cell.
-        # We still consider a same-cell range buff when it is what enables the
-        # shot.  If there is no current shot, retain the exhaustive search over
-        # all reachable cells to find a safe move-to-shot.
         immediate = False
         movement_required = any(
             c.get("state") == 2 and c.get("success") is None and
@@ -650,7 +800,7 @@ class TurnSolver:
               and challenge_history["walked"] != 1 and pm > 0) or
              (str(c.get("name") or "").casefold() == "nomade" and pm > 0))
             for c in challenges)
-        if self.shot_first and not movement_required:
+        if self.shot_first and not movement_required and not returning_for_statue:
             for buff in [None, *buffs]:
                 bonus = range_bonus + (buff.range_buff if buff else 0)
                 min_bonus = min_range_bonus + (buff.min_range_buff if buff else 0)
@@ -661,20 +811,59 @@ class TurnSolver:
                        for option in current_options):
                     immediate = True
                     break
-        cells_to_consider = {me.cell: 0} if immediate else reach
+        # Compare legal AoE opportunities before committing to a shot. The
+        # shortlist is only an ordering hint; the full scoring still applies
+        # challenge rules, HP-capped damage, retaliation and movement costs.
+        area_spells = [spell for spell in usable if spell.offensive and spell.zone.size > 0 and spell.pa <= pa]
+        area_rank: dict[int, tuple[int, float]] = {}
+        area_scan_until = time.monotonic() + (max(0.0, deadline - time.monotonic()) * 0.25)
+        if area_spells and len(enemies) > 1 and len(reach) > 1:
+            for cell in reach:
+                if time.monotonic() >= area_scan_until:
+                    break
+                area_rank[cell] = (0, 0.0)
+                for buff in [None, *buffs]:
+                    budget_pa = pa - (buff.pa if buff else 0)
+                    options = self._options(
+                        me, cell, fight, blocked, occupied, range_bonus + (buff.range_buff if buff else 0),
+                        refused, [spell for spell in area_spells if spell.pa <= budget_pa],
+                        min_range_bonus + (buff.min_range_buff if buff else 0), focus)
+                    for option in options:
+                        hits = sum(damage > 0 for damage in option.value.damage.values())
+                        area_rank[cell] = max(area_rank[cell], (hits, self._score([option], fight, cell, focus)[0]))
+        standing_area = area_rank.get(me.cell, (0, 0.0))
+        improvements = [cell for cell, rank in area_rank.items() if reach[cell] and rank[0] >= 2 and rank > standing_area]
+        cells_to_consider = list(reach) if not immediate else [me.cell, *improvements]
+        if self.planning_budget is not None:
+            alternatives = sorted((cell for cell in cells_to_consider if cell != me.cell), key=lambda cell: (
+                returning_for_statue and cell != challenge_turn_start,
+                "nomade" in active_names and reach[cell] < pm,
+                -area_rank.get(cell, (0, 0.0))[0], -area_rank.get(cell, (0, 0.0))[1],
+                min((self.grid.distance(cell, enemy.cell) for enemy in enemies), default=0), reach[cell]))
+            cells_to_consider = [me.cell, *alternatives[:2]]
         best = TurnPlan(None, score=float("-inf"))
         best_ends_fight = False
-        for cell, steps in cells_to_consider.items():
+        best_preserves_challenge = False
+        stages_left = len(cells_to_consider) * (1 + len(buffs))
+        for cell in cells_to_consider:
+            steps = reach[cell]
             if best.score != float("-inf") and time.monotonic() >= deadline:
                 break
             for buff in [None, *buffs]:
                 if best.score != float("-inf") and time.monotonic() >= deadline:
                     break
+                stage_started = time.monotonic()
+                stage_budget = (deadline - stage_started) / stages_left
+                stages_left -= 1
+                search_until = stage_started + stage_budget * 0.75
+                rank_until = stage_started + stage_budget
                 left_pa = pa - (buff.pa if buff else 0)
                 bonus = range_bonus + (buff.range_buff if buff else 0)
                 min_bonus = min_range_bonus + (buff.min_range_buff if buff else 0)
                 opts = self._options(me, cell, fight, blocked, occupied, bonus, set(refused),
                                      [s for s in usable if s is not buff], min_bonus, focus)
+                if self.planning_budget is not None:
+                    opts.sort(key=lambda option: self._score([option], fight, cell, focus)[0], reverse=True)
                 legal_option_count = len(opts)
                 # A displacement can bring a target into a spell's range or
                 # line of sight. Retain target templates that aren't legal
@@ -699,9 +888,13 @@ class TurnSolver:
                             seen.add(key)
                 # Keep the best sequence for each distinct tactical outcome.
                 # Maximum damage alone can discard the push that makes a safe end cell possible.
-                outcomes: dict[tuple, tuple[float, set[str], list[PlannedCast]]] = {}
+                outcomes: dict[tuple, tuple[float, set[str], list[PlannedCast], float]] = {}
                 for n in range(1, self.max_casts + 1):
+                    if n > 1 and time.monotonic() >= search_until:
+                        break
                     for combo in itertools.combinations_with_replacement(range(len(opts)), n):
+                        if n > 1 and time.monotonic() >= search_until:
+                            break
                         if sum(opts[i].spell.pa for i in combo) > left_pa:
                             continue
                         cnt: dict[str, int] = {}
@@ -725,17 +918,20 @@ class TurnSolver:
                         displaced = any((opts[i].value is not None and opts[i].value.caster_to is not None)
                                         or any(e.kind in {"push", "retreat"} for e in opts[i].spell.effects)
                                         for i in combo)
-                        if not displaced and any(i >= legal_option_count for i in combo):
+                        if (n == 1 or not displaced) and any(i >= legal_option_count for i in combo):
                             continue
                         orders = sorted(set(itertools.permutations(combo))) if displaced else [combo]
                         for order in orders:
+                            if n > 1 and time.monotonic() >= search_until:
+                                break
                             seq = [opts[i] for i in order]
-                            if displaced:
+                            if displaced and len(seq) > 1:
                                 seq = self._simulate_displacement_sequence(seq, fight, cell, blocked,
                                                                            bonus, min_bonus, set(refused))
                                 if seq is None:
                                     continue
                             sc = self._score(seq, fight, cell, focus, preserve_order=displaced)
+                            penalty = 0.0
                             if zombie_budget is not None and steps < zombie_budget and len(sc[1]) == len(enemies):
                                 continue  # the last kill would end the fight before the required step
                             if challenges:
@@ -762,12 +958,18 @@ class TurnSolver:
                                     pushed.update(planned_cast.value.pushed_to)
                                     if planned_cast.value.caster_to is not None:
                                         caster_to = planned_cast.value.caster_to
-                            outcome = (tuple(sorted(pushed.items())), tuple(sorted(sc[1])), caster_to)
+                            outcome = (tuple(sorted(pushed.items())), tuple(sorted(sc[1])), caster_to, bool(penalty))
                             if outcome not in outcomes or sc[0] > outcomes[outcome][0] + 1e-9:
-                                outcomes[outcome] = sc
+                                outcomes[outcome] = (*sc, penalty)
                 if not outcomes:
-                    outcomes[((), (), None)] = (0.0, set(), [])
-                for cast_score, dead, casts in outcomes.values():
+                    outcomes[((), (), None, False)] = (0.0, set(), [], 0.0)
+                ranked_outcomes = outcomes.values()
+                if self.planning_budget is not None:
+                    ranked_outcomes = sorted(ranked_outcomes, key=lambda outcome: (
+                        prefer_challenges and not outcome[3], outcome[0]), reverse=True)
+                for index, (cast_score, dead, casts, spell_penalty) in enumerate(ranked_outcomes):
+                    if time.monotonic() >= (rank_until if index else deadline):
+                        break
                     killed_cells = list(challenge_history.get("killed_cells") or []) + [int(e.cell) for e in enemies if e.id in dead and e.cell is not None]
                     if buff is not None and not casts:
                         continue  # a range buff only helps if it enables a cast this turn
@@ -792,9 +994,20 @@ class TurnSolver:
                                                          tacklers={e.cell for e in alive} | unknown_tacklers)
                         if not casts and not steps:
                             kite_reach = {dst: cost for dst, cost in kite_reach.items() if not cost or dst not in refused_moves}
-                    plan_threat = threats(alive, plan_occupied, kite_reach)
+                    try:
+                        plan_threat = threats(alive, plan_occupied, kite_reach)
+                    except TimeoutError:
+                        break
                     end, end_danger = post_cast_cell, plan_threat[post_cast_cell]
                     position_challenges = challenges
+                    # A kill-cell challenge needs a near enough target on the
+                    # next turn. In equally safe positions, set up that kill
+                    # instead of kiting away while there is no kill cell yet.
+                    kill_setup_cell = None
+                    if not killed_cells and alive and {"conquérant", "conquerant"} & active_names:
+                        kill_setup_cell = min(alive, key=lambda enemy: (
+                            enemy.hp if enemy.hp is not None else float("inf"),
+                            self.grid.distance(post_cast_cell, enemy.cell))).cell
                     if len(kite_reach) > 1:
                         # Safety order follows the reference policy: least
                         # expected incoming damage, then greatest distance, then
@@ -803,7 +1016,7 @@ class TurnSolver:
                         # same (often zero) estimated threat.
                         alive_for_safety = alive
                         if alive_for_safety:
-                            def kite_key(candidate: int) -> tuple[float, bool, int, int]:
+                            def kite_key(candidate: int) -> tuple[bool, float, bool, int, int]:
                                 candidate_walk = (int(reach[candidate]) if not casts and buff is None and candidate in reach
                                                   else steps + int(kite_reach[candidate]))
                                 position_cost = challenge_position_cost(position_challenges, candidate, alive_for_safety, self.grid, challenge_reward,
@@ -812,11 +1025,15 @@ class TurnSolver:
                                                                           planned_walk=candidate_walk, available_pm=pm,
                                                                           turn_number=challenge_turn_number, killed_cells=killed_cells)
                                 candidate_danger = plan_threat[candidate]
-                                return (tw * candidate_danger + _position_penalty(position_cost, candidate_danger, me.hp, cast_score),
+                                preserves = (prefer_challenges and (bool(casts) or returning_for_statue or bool(challenge_used_turn))
+                                             and not position_cost and me.hp is not None and me.hp > 2 * candidate_danger)
+                                return (not preserves,
+                                        tw * candidate_danger + _position_penalty(position_cost, candidate_danger, me.hp, cast_score),
                                         wounded and bool(beacons) and not any(
                                             self.grid.has_los(beacon, candidate, sight | plan_occupied)
                                             for beacon in beacons),
-                                        -min(self.grid.distance(candidate, e.cell) for e in alive_for_safety),
+                                        (self.grid.distance(candidate, kill_setup_cell) if kill_setup_cell is not None
+                                         else -min(self.grid.distance(candidate, e.cell) for e in alive_for_safety)),
                                         int(kite_reach[candidate]))
                             chosen = min(kite_reach, key=kite_key)
                             chosen_danger = plan_threat[chosen]
@@ -834,6 +1051,7 @@ class TurnSolver:
                     if alive:
                         standoff = self.w["standoff"] * min(self.grid.distance(end, e.cell) for e in alive)  # type: ignore[arg-type]
                     score = cast_score - tw * end_danger - self.w["move"] * steps + approach + standoff
+                    position_cost = 0.0
                     if position_challenges:
                         position_cost = challenge_position_cost(position_challenges, end, alive, self.grid, challenge_reward,
                                                             blocked=blocked, los_blocked=(set(fight.los_blocked_cells) | plan_occupied) if fight.los_blocked_cells is not None else None,
@@ -841,7 +1059,10 @@ class TurnSolver:
                                                                 planned_walk=final_walk, available_pm=pm, turn_number=challenge_turn_number,
                                                                 killed_cells=killed_cells)
                         score -= _position_penalty(position_cost, end_danger, me.hp, cast_score)
-                    if score > best.score + 1e-9:
+                    makes_progress = bool(casts) or (returning_for_statue and end == challenge_turn_start)
+                    preserves = (prefer_challenges and makes_progress and not spell_penalty and not position_cost
+                                 and me.hp is not None and me.hp > max(1.0, end_danger) * 2)
+                    if (preserves, score) > (best_preserves_challenge, best.score + 1e-9):
                         seq = ([PlannedCast(buff, me.cell if cell == me.cell else cell, "", 0.0)] if buff else []) + casts
                         # Without a cast between them, walking to a staging cell
                         # and immediately kiting again can reverse the path.
@@ -851,9 +1072,12 @@ class TurnSolver:
                         best = TurnPlan(first_move, seq, kite_move, score,
                                         end_cell=end, danger=end_danger)
                         best_ends_fight = not alive
+                        best_preserves_challenge = preserves
+        if time.monotonic() >= deadline and not (best.casts or best.move_to is not None):
+            return on_timeout()
         if best.score == float("-inf"):
             return TurnPlan(None, why="no reachable cell")
-        if wounded and enemies and not best_ends_fight and not beacons:
+        if wounded and enemies and not best_ends_fight and not beacons and time.monotonic() < deadline:
             targetable = fight.targetable_cells if fight.targetable_cells is not None else range(self.grid.n_cells)
             for spell in usable:
                 if not spell.survival_beacon or spell.pa > pa:
@@ -870,7 +1094,7 @@ class TurnSolver:
                     return TurnPlan(None, [PlannedCast(spell, cell, "", 0.0)], end_cell=me.cell,
                                     why="place a survival beacon in line of sight while injured")
         dmg = sum(c.damage for c in best.casts)
-        shot_mode = "take current shot" if immediate else "move-to-shot search"
+        shot_mode = ("move for better shot" if best.move_to is not None else "take current shot") if best.casts else "positioning"
         best.why = (f"{shot_mode}; {len([c for c in best.casts if c.damage])} cast(s) for {dmg:.0f} expected dmg, "
                     f"end danger {best.danger:.0f}"
                     + (f", move to {best.move_to}" if best.move_to is not None else "")
@@ -909,6 +1133,8 @@ class FightSession:
         self.challenge_turn_start: int | None = None
         self.challenge_history: dict = {}
         self.per_target: dict[tuple, int] = {}
+        self.native_cast_targets: dict[int, str | None] = {}
+        self.target_casts: dict[tuple[int, str], int] = {}
         # The passive fight snapshot reliably exposes turn-start AP/PM, but
         # does not always include a fresh characteristics packet after each
         # individual movement/cast.  Keep a conservative local ledger for
@@ -931,6 +1157,8 @@ class FightSession:
         self.turn += 1
         self.used = {}
         self.per_target = {}
+        self.native_cast_targets.clear()
+        self.target_casts.clear()
         self.pa_spent = 0
         self.pm_spent = 0
         self.turn_start_pa = pa_current
@@ -983,10 +1211,11 @@ class FightSession:
             self.last_action_was_move = True
 
     def remaining_points(self, pa: int, pm: int, *, pa_current: int | None = None,
-                         pm_current: int | None = None) -> tuple[int, int]:
+                         pm_current: int | None = None, pa_gained: int = 0, pm_gained: int = 0) -> tuple[int, int]:
         pa_base = self.turn_start_pa if self.turn_start_pa is not None else int(pa)
         pm_base = self.turn_start_pm if self.turn_start_pm is not None else int(pm)
-        left_pa, left_pm = max(0, pa_base - self.pa_spent), max(0, pm_base - self.pm_spent)
+        left_pa = max(0, pa_base + pa_gained - self.pa_spent)
+        left_pm = max(0, pm_base + pm_gained - self.pm_spent)
         if pa_current is not None:
             left_pa = min(left_pa, max(0, int(pa_current)))
         if pm_current is not None:
@@ -1001,32 +1230,41 @@ class FightSession:
         # A confirmed input can trigger several server-side reactions.
         # Rank the next move and cast, then solve the actual board again.
         return TurnSolver(grid, self.available(), self.role, self.book, self.level,
-                          weights={"focus": self.strategy.get("focus_weight", WEIGHTS["focus"])},
-                          max_casts=1 if reactive else 3, planning_budget=2.5 if reactive else None,
+                          weights={"focus": self.strategy.get("focus_weight", WEIGHTS["focus"]),
+                                   "kill": 65.0 if self.challenge_reward == "drop" else WEIGHTS["kill"]},
+                          max_casts=1 if reactive else 3, planning_budget=LIVE_PLANNING_SECONDS,
                           shot_first=bool(self.strategy.get("shot_first", True)), challenge_spellbook=self.spells)
 
-    def plan(self, grid: Grid, fight: FightState, pa: int, pm: int, refused: set = frozenset(), *, refused_moves=()) -> TurnPlan:
+    def plan(self, grid: Grid, fight: FightState, pa: int, pm: int, refused: set = frozenset(), *,
+             refused_moves=(), position_only: bool = False) -> TurnPlan:
         for f in fight.enemies():
             if f.name and not f.name.startswith("enemy"):  # placeholder names from the grid reader
                 self.book.ensure(f.name)
+            # Load the static monster spell data once, before the timed search.
+            self.book.spells(f)
         # Don't re-plan a second consecutive walk back through the first
         # path. A spell between moves makes another kite decision useful.
-        needs_remaining_move = any(str(c.get("name") or "").casefold() == "nomade" and c.get("state") == 2
+        needs_remaining_move = any(str(c.get("name") or "").casefold() in {"nomade", "statue"} and c.get("state") == 2
                                    and c.get("success") is None for c in self.challenges)
-        if self.last_action_was_move and not needs_remaining_move:
+        if self.last_action_was_move and not needs_remaining_move and not position_only:
             pm = 0
         challenge_turn = {k: max(self.used.get(k, 0), self.observed_used.get(k, 0))
                           for k in self.used.keys() | self.observed_used.keys()}
         challenge_fight = {k: max(self.used_fight.get(k, 0), self.observed_used_fight.get(k, 0))
                            for k in self.used_fight.keys() | self.observed_used_fight.keys()}
+        per_target = dict(self.per_target)
+        for (spell_id, target), count in self.target_casts.items():
+            key = (f"spell:{spell_id}", target)
+            per_target[key] = max(per_target.get(key, 0), count)
         return self.solver(grid).plan(fight, pa, pm, refused=refused, refused_moves=refused_moves,
-                                      used=self.used, per_target_used=self.per_target,
+                                      used=self.used, per_target_used=per_target,
                                       range_bonus=self.range_bonus, min_range_bonus=self.min_range_bonus,
                                       focus=self.strategy.get("focus"),
                                       style=self.strategy.get("style", "aggressive"), challenges=self.challenges,
                                       used_fight=challenge_fight, challenge_reward=self.challenge_reward,
                                       challenge_used_turn=challenge_turn, challenge_turn_start=self.challenge_turn_start,
-                                      challenge_history=self.challenge_history, challenge_turn_number=self.turn)
+                                      challenge_history=self.challenge_history, challenge_turn_number=self.turn,
+                                      position_only=position_only)
 
 
 __all__ = ["FightSession", "PlannedCast", "TurnPlan", "TurnSolver", "zone_cells"]

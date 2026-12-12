@@ -137,8 +137,9 @@ class FakeBackend:
     def mouse_position(self):
         return self.mouse
 
-    def post_mouse(self, kind, x, y, button="left", click_state=1):
-        self.events.append(("mouse", kind, round(x, 2), round(y, 2), button, click_state))
+    def post_mouse(self, kind, x, y, button="left", click_state=1, *, flags=0):
+        event = ("mouse", kind, round(x, 2), round(y, 2), button, click_state)
+        self.events.append((*event, flags) if flags else event)
         self.mouse = (x, y)
         if self.mouse_hook:
             self.mouse_hook(self)

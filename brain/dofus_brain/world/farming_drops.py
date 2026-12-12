@@ -227,10 +227,26 @@ class FarmingDropStore:
             return True
 
 
+def observed_fighter_updates(events: list[dict[str, Any]]):
+    """Yield the fighter records carried by each supported fight event."""
+    for event in events:
+        kind = event.get("kind")
+        if kind == "fighter_show":
+            yield {**event, "id": event.get("actor_id")}
+        elif kind == "fighter_refresh" and event.get("fighter"):
+            yield event["fighter"]
+        elif kind == "fighter_synchronize":
+            yield from event.get("fighters") or ()
+
+
+def observed_fighter_team(events: list[dict[str, Any]], actor_id: int) -> int | None:
+    return next((fighter["team"] for fighter in observed_fighter_updates(events)
+                 if fighter.get("id") == actor_id and fighter.get("team") is not None), None)
+
+
 def observed_monsters(events: list[dict[str, Any]], character_id: int) -> list[dict[str, Any]]:
     """Extract enemy types observed during the fight, including late arrivals."""
-    own_team = next((event.get("team") for event in events if event.get("kind") == "fighter_show"
-                     and event.get("actor_id") == character_id and event.get("team") is not None), None)
+    own_team = observed_fighter_team(events, character_id)
     if own_team is None:
         return []
     monsters: dict[int, dict[str, Any]] = {}
@@ -238,12 +254,13 @@ def observed_monsters(events: list[dict[str, Any]], character_id: int) -> list[d
     for event in events:
         if event.get("kind") == "turn_marker":
             first_turn = True
-        if (event.get("kind") != "fighter_show" or event.get("team") is None or event.get("team") == own_team
-                or event.get("monster_id") is None or event.get("actor_id") is None):
-            continue
-        actor = int(event["actor_id"])
-        if actor not in monsters:
-            monsters[actor] = {"actor_id": actor, "monster_id": int(event["monster_id"]),
-                               "name": event.get("name"), "level": event.get("level"), "grade": event.get("grade"),
-                               "observed_after_first_turn": first_turn}
+        for fighter in observed_fighter_updates([event]):
+            if (fighter.get("team") is None or fighter["team"] == own_team
+                    or fighter.get("monster_id") is None or fighter.get("id") is None):
+                continue
+            actor = int(fighter["id"])
+            if actor not in monsters:
+                monsters[actor] = {"actor_id": actor, "monster_id": int(fighter["monster_id"]),
+                                   "name": fighter.get("name"), "level": fighter.get("level"), "grade": fighter.get("grade"),
+                                   "observed_after_first_turn": first_turn}
     return list(monsters.values())

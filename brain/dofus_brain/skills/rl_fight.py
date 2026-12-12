@@ -2,8 +2,9 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
-from .combat import PlannedCast, TurnPlan, live_cast_target_valid
-from .spellmodel import SpellModel, can_target
+from ..game.grid import Grid
+from .combat import PlannedCast, TurnPlan, cast_would_damage_ally, confirmed_target_casts, live_cast_target_valid
+from .spellmodel import SpellModel, can_target, direct_friendly_damage_zones
 
 LIVE_DIR = Path(__file__).resolve().parents[3] / "fight-rl" / "live"
 
@@ -17,6 +18,13 @@ def open_worker():
         worker.close()
         raise ValueError("the trained combat worker failed to load")
     return worker
+
+
+def keyed_bar_spells(spells, shortcuts, keys):
+    slots = {entry.get("spell_id") for entry in shortcuts
+             if entry.get("bar") == 1 and entry.get("kind") == "spell"
+             and type(entry.get("slot")) is int and 0 <= entry["slot"] < len(keys) and keys[entry["slot"]]}
+    return [spell for spell in spells if spell.get("spell_id") in slots and spell.get("available") is not False]
 
 
 def reachable_walks(grid, fight, pm, walkable):
@@ -49,6 +57,7 @@ def _turn_memory(events, actor_id, current_cell, session):
     # Find this turn's boundary before looking for the preceding position.
     # A sparse capture can still use the positions observed across snapshots.
     visited = set()
+    moves = 0
     for index in range(len(events) - 1, -1, -1):
         event = events[index]
         kind = event.get("kind")
@@ -67,10 +76,13 @@ def _turn_memory(events, actor_id, current_cell, session):
             break
         if kind in {"context_creation", "fight_result", "turn_end"}:
             break
+        if kind == "movement" and event.get("actor_id") == actor_id and event.get("start_cell") != event.get("end_cell"):
+            moves += 1
         visited.update(cell for cell in _actor_cells(event, actor_id) if isinstance(cell, int) and 0 <= cell < 560)
     if session.turn_start_cell is None:
         session.turn_start_cell = current_cell
     session.visited_cells.update((session.turn_start_cell, current_cell))
+    return moves
 
 
 def _turn_order(raw, rows, own_id):
@@ -159,7 +171,8 @@ def _current_shield(actor, buffs):
 
 
 def policy_snapshot(fight, raw, session, breed, pa, pm, walkable, action_count, movement_cells, *,
-                    spell_info=None, live_spells=None):
+                    spell_info=None, live_spells=None, character_id=None, character_level=None,
+                    character_spells=None):
     actors = {str(f["id"]): f for f in raw.get("fighters", ()) if f.get("id") is not None}
     spell_rows = {spell["spell_id"]: spell for spell in live_spells or ()
                   if type(spell.get("spell_id")) is int and spell.get("available") is not False}
@@ -168,26 +181,36 @@ def policy_snapshot(fight, raw, session, breed, pa, pm, walkable, action_count, 
     blocked = set(fight.blocked_cells)
     rows = []
     for f in fight.fighters:
-        if f.hp is not None and f.hp <= 0:
+        if f.cell is None or f.team == "unknown" or f.hp is not None and f.hp <= 0:
             continue
-        actor = actors[f.id]
-        if f.team == "unknown" or f.hp is None or f.hp_max is None:
-            raise ValueError(f"incomplete fighter state for {f.name} ({f.id}): team={f.team}, hp={f.hp}, hp_max={f.hp_max}")
-        row = {key: actor[key] for key in ("breed", "monster_id", "grade", "level", "invisible", "states")
+        actor = actors.get(f.id, {})
+        is_character = f.id == str(character_id) if character_id is not None else f.is_self
+        row = {key: actor[key] for key in ("breed", "monster_id", "grade", "level", "invisible", "companion_id")
                if actor.get(key) is not None}
-        if actor.get("summoner_id") is not None:
-            row["summoner_id"] = str(actor["summoner_id"])
+        for key in ("summoner_id", "owner_id"):
+            if actor.get(key) is not None:
+                row[key] = str(actor[key])
         buffs, spell_buffs = _fighter_buffs(actor, session, spell_info)
         shield_points = _current_shield(actor, buffs)
         characteristics = dict(f.characteristics)
         for key, value in (actor.get("buff_stat_base") or {}).items():
             if key not in {"pa", "pm"}:
                 characteristics[key] = value
-        row.update(id=f.id, name=f.name, cell=f.cell, team=f.team, is_self=f.is_self,
-                   hp=f.hp, hp_max=f.hp_max, max_hp=f.hp_max, shield=shield_points, shield_points=shield_points,
-                   pa=actor.get("pa_effective", actor.get("pa_current", f.pa)),
-                   pm=actor.get("pm_effective", actor.get("pm_current", f.pm)),
+        row.update(id=f.id, name=f.name, cell=f.cell, team=f.team, is_self=is_character,
+                   shield=shield_points, shield_points=shield_points, states=actor.get("states") or [],
+                   pa=actor.get("pa_current", actor.get("pa_effective", f.pa)),
+                   pm=actor.get("pm_current", actor.get("pm_effective", f.pm)),
                    characteristics=characteristics, buffs=buffs)
+        if f.hp is not None:
+            row["hp"] = f.hp
+        if f.hp_max is not None:
+            row.update(hp_max=f.hp_max, max_hp=f.hp_max)
+        if is_character:
+            row.update(breed=breed, level=character_level or session.level)
+            if character_spells is not None:
+                row["spells"] = [spell["spell_id"] for spell in character_spells]
+        if is_character or "companion_id" in row:
+            row.update(pa_max=actor.get("pa", f.pa), pm_max=actor.get("pm", f.pm))
         if spell_buffs:
             row["spell_buffs"] = spell_buffs
         if f.is_self:
@@ -195,7 +218,11 @@ def policy_snapshot(fight, raw, session, breed, pa, pm, walkable, action_count, 
                 session.turn_start_pa = f.pa if f.pa is not None else pa
             if session.turn_start_pm is None:
                 session.turn_start_pm = f.pm if f.pm is not None else pm
-            _turn_memory(raw.get("events") or (), int(f.id), f.cell, session)
+            moves = _turn_memory(raw.get("events") or (), int(f.id), f.cell, session)
+            target_casts = {}
+            for (spell_id, target), count in confirmed_target_casts(
+                    raw.get("events") or [], int(f.id), session.native_cast_targets).items():
+                target_casts.setdefault(str(spell_id), {})[target] = count
             cooldowns = {}
             casts = {}
             for ident in spell_ids:
@@ -210,19 +237,30 @@ def policy_snapshot(fight, raw, session, breed, pa, pm, walkable, action_count, 
                 left = max(initial - session.turn + 1, cooldown - (session.turn - last) if last is not None else 0)
                 if left > 0:
                     cooldowns[str(ident)] = left
-            row.update(breed=breed, level=session.level, pa=pa, pm=pm,
+            row.update(pa=pa, pm=pm,
                        pa_max=session.turn_start_pa, pm_max=session.turn_start_pm,
                        turn_start_cell=session.turn_start_cell, visited_cells=sorted(session.visited_cells),
                        spells=spell_ids,
-                       cooldowns=cooldowns, casts_this_turn=casts)
+                       cooldowns=cooldowns, casts_this_turn=casts, casts_by_target_this_turn=target_casts,
+                       moves_this_turn=moves)
         rows.append(row)
     opaque = set(fight.los_blocked_cells)
-    return {"turn": session.turn, "walkable_cells": sorted(set(walkable) - blocked),
+    acting_id = next((f.id for f in fight.fighters if f.is_self), None)
+    if not any(row["id"] == acting_id for row in rows):
+        raise ValueError("the acting fighter has no confirmed cell or team")
+    own_id = next((row["id"] for row in rows if row["is_self"]), acting_id)
+    return {"turn": session.turn, "acting_id": acting_id, "walkable_cells": sorted(set(walkable) - blocked),
             "blocked_cells": sorted(blocked | opaque), "los_blocked_cells": sorted(opaque), "fighters": rows,
-            "order": _turn_order(raw, rows, next(row["id"] for row in rows if row["is_self"])),
+            "order": _turn_order(raw, rows, own_id),
             "movement_cells": sorted(movement_cells),
             "actions_this_turn": action_count,
             **{key: raw[key] for key in ("glyphs", "traps") if key in raw}}
+
+
+def check_target_cast_limit(spell, target_id, counts):
+    if (spell.spell_id is not None and target_id is not None
+            and counts.get((spell.spell_id, str(target_id)), 0) >= spell.per_target):
+        raise ValueError(f"{spell.name} reached its {spell.per_target}-cast limit on target {target_id} this turn")
 
 
 def policy_plan(action, grid, fight, session, pa, pm, walkable):
@@ -247,9 +285,13 @@ def policy_plan(action, grid, fight, session, pa, pm, walkable):
             or session.observed_used.get(spell.tracking_key, 0) >= spell.per_turn):
         raise ValueError("model spell is unavailable")
     target = str(action["target"]) if spell.offensive and action.get("target") is not None else ""
-    if session.per_target.get((spell.tracking_key, target or cell), 0) >= spell.per_target:
+    center_target = next((f.id for f in fight.fighters if f.cell == cell), None)
+    check_target_cast_limit(spell, center_target, session.target_casts)
+    if session.per_target.get((spell.tracking_key, center_target or cell), 0) >= spell.per_target:
         raise ValueError("model cast exceeds the per-target limit")
     cast = PlannedCast(spell, cell, target, 0)
+    if cast_would_damage_ally(grid, cast, me, fight.fighters):
+        raise ValueError(f"{spell.name} at cell {cell} would hit an ally")
     if not live_cast_target_valid(grid, cast, me, fight.fighters):
         raise ValueError(f"{spell.name} at cell {cell} has no valid live target")
     stat_range = int(me.characteristics.get("range", 0))
@@ -260,7 +302,7 @@ def policy_plan(action, grid, fight, session, pa, pm, walkable):
     return TurnPlan(None, [cast], why="Trained model cast")
 
 
-def worker_validated_cast(action, fight, pa, spells, shortcuts, keys):
+def worker_validated_cast(action, fight, pa, spells, shortcuts, keys, *, target_casts=None):
     """Bind a worker-only cast to a real learned spell and a live shortcut."""
     ident, cell = action.get("spell_id"), action.get("cell")
     if type(ident) is not int or type(cell) is not int or cell not in fight.targetable_cells:
@@ -278,9 +320,16 @@ def worker_validated_cast(action, fight, pa, spells, shortcuts, keys):
     target = next((f for f in fight.fighters if f.id == str(target_id)), None)
     if target_id is not None and (target is None or target.cell != cell or (target.hp is not None and target.hp <= 0)):
         raise ValueError(f"{spell['name']} target moved or disappeared")
-    metadata = SpellModel(spell["name"], keys[slot], cost, spell_id=ident)
-    return TurnPlan(None, [PlannedCast(metadata, cell, str(target_id) if target is not None else "", 0)],
-                    why="Trained model cast validated by the worker")
+    limit = spell.get("max_cast_target")
+    metadata = SpellModel(spell["name"], keys[slot], cost, spell_id=ident,
+                          friendly_damage_zones=direct_friendly_damage_zones(spell),
+                          per_target=limit if type(limit) is int and limit > 0 else 99)
+    center_target = next((f.id for f in fight.fighters if f.cell == cell), None)
+    check_target_cast_limit(metadata, center_target, target_casts or {})
+    cast = PlannedCast(metadata, cell, str(target_id) if target is not None else "", 0)
+    if (caster := fight.me()) is not None and cast_would_damage_ally(Grid(), cast, caster, fight.fighters):
+        raise ValueError(f"{spell['name']} at cell {cell} would hit an ally")
+    return TurnPlan(None, [cast], why="Trained model cast validated by the worker")
 
 
 def first_plan_action(plan):

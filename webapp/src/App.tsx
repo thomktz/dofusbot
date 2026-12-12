@@ -9,6 +9,7 @@ import { isActiveFight, NetworkScanPanel } from "./components/CombatPanel";
 import { FightReplay } from "./components/FightReplay";
 import { WorldMapPanel } from "./components/WorldMapPanel";
 import { MapAtlasPanel } from "./components/MapAtlasPanel";
+import { ZoneBonusesPanel } from "./components/ZoneBonusesPanel";
 import { CraftPlanPanel } from "./components/CraftPlanPanel";
 import { FightPolicyPicker, FightStatusPanel } from "./components/FightStatusPanel";
 import { Toasts } from "./components/Toasts";
@@ -17,6 +18,7 @@ import { AdventurePanel } from "./components/AdventurePanel";
 import { AuctionPanel } from "./components/AuctionPanel";
 import { AgentGoalPanel } from "./components/AgentGoalPanel";
 import { ProfessionPlanner } from "./components/ProfessionPlanner";
+import { MetiersPanel } from "./components/MetiersPanel";
 import { AgentActivityPanel } from "./components/AgentActivityPanel";
 import { GuideLibrary } from "./components/GuideLibrary";
 import { guideIdForRun } from "./components/GuideRunSteps";
@@ -34,7 +36,7 @@ export function App() {
   const [createProfileOpen, setCreateProfileOpen] = useState(false);
   const [profileCreateError, setProfileCreateError] = useState<string | null>(null);
   const [selectedAccount, setSelectedAccount] = useState<number | null>(null);
-  const [workspace, setWorkspace] = useState<"world" | "map" | "combat" | "auction" | "agent" | "quests" | "todo">("world");
+  const [workspace, setWorkspace] = useState<"world" | "map" | "combat" | "auction" | "agent" | "quests" | "metiers" | "todo">("world");
   const [agentToolsOpen, setAgentToolsOpen] = useState(false);
   const [profileLabel, setProfileLabel] = useState("");
   const [newProfileEmail, setNewProfileEmail] = useState("");
@@ -143,7 +145,7 @@ export function App() {
         <DashboardOverview game={st.game} result={st.network.result} />
         <MissionBar status={st.agentGoal} onOpen={() => setWorkspace("agent")} onPause={() => void request("agent.goal.pause", {})} onResume={() => void request("agent.goal.resume", {})} />
       </header>
-      <div className="app-body"><nav className="workspace-nav" aria-label="Dashboard sections"><button className={workspace === "world" ? "active" : ""} onClick={() => setWorkspace("world")}><span>◇</span>World</button><button className={workspace === "map" ? "active" : ""} onClick={() => setWorkspace("map")}><span>⌖</span>Map</button><button className={workspace === "combat" ? "active" : ""} onClick={() => setWorkspace("combat")}><span>⚔</span>Combat</button><button className={workspace === "auction" ? "active" : ""} onClick={() => setWorkspace("auction")}><span>⚖</span>Auction</button><button className={workspace === "quests" ? "active" : ""} onClick={() => setWorkspace("quests")}><span>▤</span>Quests</button><button className={workspace === "agent" ? "active" : ""} onClick={() => setWorkspace("agent")}><span>✦<i className={`agent-nav-dot ${st.agentGoal.llm_active ? "on" : ""}`} /></span>Agent</button><button className={workspace === "todo" ? "active" : ""} onClick={() => setWorkspace("todo")}><span aria-hidden="true">☑</span>Todo</button><div className="workspace-nav-foot"><i className={`dot ${st.network.state === "listening" ? "on" : ""}`} />{st.network.state === "listening" ? "Live" : "Offline"}</div></nav><section className="workspace">
+      <div className="app-body"><nav className="workspace-nav" aria-label="Dashboard sections"><button className={workspace === "world" ? "active" : ""} onClick={() => setWorkspace("world")}><span>◇</span>World</button><button className={workspace === "map" ? "active" : ""} onClick={() => setWorkspace("map")}><span>⌖</span>Map</button><button className={workspace === "combat" ? "active" : ""} onClick={() => setWorkspace("combat")}><span>⚔</span>Combat</button><button className={workspace === "auction" ? "active" : ""} onClick={() => setWorkspace("auction")}><span>⚖</span>Auction</button><button className={workspace === "quests" ? "active" : ""} onClick={() => setWorkspace("quests")}><span>▤</span>Quests</button><button className={workspace === "agent" ? "active" : ""} onClick={() => setWorkspace("agent")}><span>✦<i className={`agent-nav-dot ${st.agentGoal.llm_active ? "on" : ""}`} /></span>Agent</button><button className={workspace === "metiers" ? "active" : ""} onClick={() => setWorkspace("metiers")}><span aria-hidden="true">⚒</span>Métiers</button><button className={workspace === "todo" ? "active" : ""} onClick={() => setWorkspace("todo")}><span aria-hidden="true">☑</span>Todo</button><div className="workspace-nav-foot"><i className={`dot ${st.network.state === "listening" ? "on" : ""}`} />{st.network.state === "listening" ? "Live" : "Offline"}</div></nav><section className="workspace">
         {workspace === "agent" && <><AgentGoalPanel status={st.agentGoal} questProgress={st.questProgress} mapId={st.network.result?.map_id} connected={connected}
           onStart={(goal, on_complete) => void request("agent.goal.start", { goal, on_complete })}
           onStartWorkflow={(title, steps, bank) => request("agent.workflow.start", { title, steps, ...bank })}
@@ -164,8 +166,11 @@ export function App() {
           onStart={plan => request("agent.professions.start", plan)} />
         <CraftPlanPanel key={`${st.accounts.active_profile_id ?? "none"}:${st.accounts.active_account_id ?? "none"}`} revision={JSON.stringify({ items: st.network.result?.inventory?.objects?.map(item => [item.gid, item.quantity, item.position]), quests: st.network.result?.quests?.active })} /><AgentActivityPanel logs={st.logs} /></>}
         </details></>}
+        {workspace === "metiers" && <MetiersPanel key={`${st.accounts.active_profile_id ?? activeAccount ?? "none"}:${st.network.result?.character?.entity_id ?? "none"}`}
+          liveJobs={st.network.result?.jobs ?? []} characterId={st.network.result?.character?.entity_id} goalStatus={st.agentGoal} />}
         {workspace === "quests" && <GuideLibrary key={`${st.accounts.active_profile_id ?? activeAccount ?? "none"}`} initialGuide={guideIdForRun(st.agentGoal.run)} onStarted={() => setWorkspace("agent")} />}
         {(workspace === "world" || workspace === "map") && <WorldMapPanel result={st.network.result} profileId={st.accounts.active_profile_id} onMove={(direction) => void request("map.move", { direction })} onCell={(cell) => void request("map.go_to_cell", { cell })} onMob={attackGroup} onNpc={(entity_id, cell) => void request("npcs.talk", { entity_id, cell })} onInteractive={(id, cell) => void request("interactives.use", { id, cell })} />}
+        {workspace === "map" && <ZoneBonusesPanel profileId={st.accounts.active_profile_id} />}
         {workspace === "map" && <MapAtlasPanel currentMap={st.network.result?.map_id} destination={goalAtlasDestination(st.agentGoal)} region={st.network.result?.map_position?.subarea_name ?? st.network.result?.map_position?.area_name} />}
         {workspace === "world" && <NetworkScanPanel network={st.network} connected={connected} npcs={st.npcs} onAttackGroup={attackGroup}
           onTalkNpc={(entityId, cell) => { if (cell != null) void request("npcs.talk", { entity_id: entityId, cell }); }}

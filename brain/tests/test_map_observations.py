@@ -1,6 +1,29 @@
 from dofus_brain.world.map_observations import MapObservationStore
 
 
+def test_xp_pack_sightings_excludes_over_level_packs_other_servers_and_interiors(tmp_path):
+    store = MapObservationStore(tmp_path / "atlas.sqlite3")
+
+    def observe(map_id, server_id, world_map, levels, seen_at):
+        store.observe({
+            "map_id": map_id, "character": {"server_id": server_id},
+            "map_position": {"world_map": world_map, "sub_area_id": 31, "x": map_id, "y": 2},
+            "groups": [{"members": [
+                {"monster_id": 1 + index, "name": f"Monster {index}", "level": level}
+                for index, level in enumerate(levels)
+            ]}],
+        }, seen_at)
+
+    observe(1, 7, 1, [55, 55], 10)
+    observe(2, 7, 1, [30, 30, 30], 20)
+    observe(3, 7, 1, [90, 90], 30)
+    observe(4, 8, 1, [55, 55], 40)
+    observe(5, 7, -1, [55, 55], 50)
+    assert store.xp_pack_sightings([31], 84, 7) == {
+        31: {"observed_maps": 2, "last_seen": 20, "waypoint": {"map_id": 2, "x": 2, "y": 2}},
+    }
+
+
 def test_harvest_ranking_uses_reachable_approach_and_exact_terrain():
     from dofus_brain.world.offline_planning import rank_harvest_candidates
     from dofus_brain.world.roleplay_path import roleplay_neighbours

@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 import numpy as np
 from PIL import Image, ImageDraw
+from dofus_control.errors import WindowNotFrontmost
 
 from fastapi import Body, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 
@@ -56,7 +57,7 @@ from .slot import SlotManager
 from .util import now_ms
 from .textnorm import norm
 from .textnorm import norm as normalize_region_name
-from .network_scan import IncrementalCaptureFlows, parse_capture, parse_streams, scan_json
+from .network_scan import IncrementalCaptureFlows, LiveFlowDecoder, parse_capture, scan_json
 from .paths import brain_home
 from .world.map_data import GameDataProvider, MapAssetProvider
 from .zaap_emulator import ZaapEmulator
@@ -69,13 +70,14 @@ from .world.orchestrator import InteractiveSkillUnavailable, LocalWorldOrchestra
 from .world.state import Actor, WorldState
 from .perception.allowed_area import contains as area_contains, polygon_points, mask_image
 from .guide_resolver import GuideResolver, GuideUnavailable, guide_preparation_current
-from .guide_library import (GuideLibrary, guide_objective_progress, guide_progress, guide_quest_availability, guide_quest_scope,
+from .guide_library import (GUIDE_MILESTONE_VERSION, GuideLibrary, guide_objective_progress, guide_progress, guide_quest_availability, guide_quest_scope,
                             guide_start_only_ids, next_guide_quest, walkthrough_stop)
 from .world.quest_planner import QuestPlanner
 from .world.world_route import (NPC_CROSSINGS, WorldGraphUnavailable, WorldRouteProvider,
-                               autotravel_destination, route_access_weapons, route_is_ungated,
+                               autotravel_destination, route_access_requirements, route_access_weapons, route_is_ungated,
                                transition_corridor, CorridorNotReachable)
 from .world.roleplay_path import find_roleplay_path, roleplay_neighbours
+from .world.offline_planning import roleplay_distances
 from .world.obstacles import PRESSURE_PASSAGES, observed_gate_states, observed_pressure_gates
 from .world.interaction import plan_interactive, transition_approach_path
 from .world.interaction_execution import InteractiveExecutor
@@ -100,18 +102,19 @@ from .world.quest_preparation_phase import (
     recipe_market_requirements,
 )
 from .world.inventory_stock import ingredient_stock, refresh_requirements
-from .world.craft_queue import (plan_craft_queue, craft_objective_confirmed, recipe_ingredients,
+from .world.craft_queue import (plan_craft_queue, craft_objective_confirmed, closed_workflow_craft_confirmed, recipe_ingredients,
                                verify_craft_level, workflow_craft_job)
 from .world.bank import (ASTRUB_BANK_FEE_MESSAGES, ASTRUB_BANK_MAP, ASTRUB_BANKERS, ASTRUB_PORTAL_MAP, INCARNAM_EXIT_MAP,
-                         AUTOMATIC_BANK_UNLOAD_TO, astrub_bank_itinerary, automatic_bank_needed, automatic_bank_policy,
+                         AUTOMATIC_BANK_UNLOAD_TO, BankStackNotVerified, astrub_bank_itinerary, automatic_bank_needed, automatic_bank_policy,
                          bank_candidates, bank_deposits, bank_stock, bank_transfer_checkpoint,
-                         bank_transfer_confirmed, pods_threshold_reached, quest_bank_reservations, workflow_reservations)
+                         bank_transfer_confirmed, pods_threshold_reached, profession_unload_threshold, quest_bank_reservations,
+                         visible_bank_batch, workflow_reservations)
 from .world.profession_xp import profession_observation, receipt_xp_samples, xp_measurement
 from .world.profession_plan import plan_profession_batch, profession_targets
 from .world.workshop_references import WORKSHOP_MAPS_BY_SKILL
 from .world.inventory_policy import InventoryPolicy
 from .world.inventory_cleanup import CleanupPreferences, CleanupItemVerificationError, InventoryActionNotSent
-from .world.farming_drops import FarmingDropStore, observed_monsters
+from .world.farming_drops import FarmingDropStore, observed_fighter_team, observed_monsters
 from .world.map_observations import MapObservationStore
 from .world.progression import record_progression_fight, review_progression
 from .world.equipment_review import equipment_upgrades
@@ -127,7 +130,7 @@ from .world.workflows import make_workflow, next_work_step, workflow_payload
 from .world.dialogue_plan import DialoguePlanStore
 from .world.offline_planning import (
     farming_candidates, monster_candidates, pack_assessment, quest_preparation, quest_crafting_requirements,
-    monster_signature, rank_farming_maps, remember_farming_map, rank_harvest_candidates, potential_drop_packs,
+    monster_signature, rank_farming_maps, remember_farming_map, rank_harvest_candidates, harvest_node_order, potential_drop_packs,
     drop_job_condition_facts, harvest_not_ready, enabled_harvest_skills, well_water_candidates, _contains_named_target,
 )
 from .world.job_modes import classify_goal, classify_goal_with_model, farming_job_spec, parse_farming_with_model, requested_monster, requested_resource, apply_pack_steering, apply_pack_steering_with_model, validated_farming_limits, apply_farming_limits
@@ -142,11 +145,15 @@ from .world.movement_calibration import (MovementCalibration, OUTSIDE_TOLERANCE_
                                          fit_grid)
 from .game.grid import Grid
 from .game.state import Fighter as TacticalFighter, FightState as TacticalFightState
-from .skills.combat import FightSession, TurnPlan, live_cast_target_valid, observed_spell_history, observed_turn_start, observed_challenge_history
-from .skills.rl_fight import first_plan_action, open_worker, policy_plan, policy_snapshot, reachable_walks, worker_validated_cast
+from .skills.combat import (FightSession, TurnPlan, TurnSolver, confirmed_target_casts, live_cast_target_valid,
+                            observed_spell_history, observed_turn_start, observed_challenge_history,
+                            observed_turn_point_gains)
+from .skills.rl_fight import (check_target_cast_limit, first_plan_action, keyed_bar_spells, open_worker,
+                             policy_plan, policy_snapshot, reachable_walks, worker_validated_cast)
 from .skills.threat import MonsterBook, observed_enemy_turn_damage
 from .skills.fight import kite_placement, models_for, live_spell_models, monster_attack_models
 from .skills.config import load_phases_config, native_spell_keys, spell_key_action
+from .skills.spellmodel import hits_friendly_damage_zone
 
 log = logging.getLogger("dofus_brain.server")
 
@@ -230,6 +237,33 @@ def world_cell_point(grid: Grid, result: dict, cell: int, *, top_corner: bool = 
             # scale is used for absolute sprite positions in MapAssetProvider.
             y -= floors[cell] * grid.ch / 43.0
     return x, y - (grid.ch / 2 if top_corner else 0)
+
+
+def monster_pack_covers_point(grid: Grid, result: dict, state: WorldState, point: tuple[float, float],
+                              *, except_id: int | None = None) -> bool:
+    """Estimate click interception from live pack anchors and projected tile elevation."""
+    for actor in state.actors.values():
+        cell = actor.cell
+        if (actor.id == except_id or actor.kind != "monster_group" or not actor.alive
+                or cell is None or not 0 <= cell < grid.n_cells):
+            continue
+        x, y = world_cell_point(grid, result, cell)
+        if abs(point[0] - x) <= .34 * grid.cw and -.35 * grid.ch <= y - point[1] <= 2.5 * grid.ch:
+            return True
+    return False
+
+
+def monster_pack_click_inset(grid: Grid, result: dict, state: WorldState, entity_id: int,
+                             cell: int) -> tuple[float, float]:
+    """Choose a point on the requested pack's anchor clear of other sprites."""
+    x, y = world_cell_point(grid, result, cell)
+    for dx, dy in ((0., 0.), (-.42, 0.), (.42, 0.), (0., -.4), (-.33, -.35), (.33, -.35)):
+        point = x + dx * grid.cw / 2, y + dy * grid.ch / 2
+        if (not monster_pack_covers_point(grid, result, state, point, except_id=entity_id)
+                and not player_obscures_screen_point(state, grid, point)):
+            return dx, dy
+    raise MonsterPackUnavailable("another live sprite covers the monster pack's click point")
+
 
 
 def dialog_reply_click_point(width: float, height: float, index: int, count: int) -> tuple[float, float]:
@@ -332,7 +366,7 @@ class NativePendingAction:
     retry_task: asyncio.Task | None = field(default=None, repr=False)
     quest_timeline: tuple[AgentGoalRun, str] | None = field(default=None, repr=False)
     retried_after_escape: bool = False
-    confirm_cast: Callable[[], None] | None = field(default=None, repr=False)
+    confirm_cast: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
     dispatch_finished_at: float | None = None
     travel_last_map_offset: int | None = None
     travel_last_map_id: int | None = None
@@ -347,6 +381,8 @@ class NativeAutoFight:
     """One opt-in native fight run, driven only by fresh fight packets."""
     enabled: bool = False
     session: FightSession | None = None
+    actor_sessions: dict[int, FightSession] = field(default_factory=dict)
+    session_actor_id: int | None = None
     turn_token: tuple[int | None, int | None] | None = None
     status: str = "idle"
     detail: str = ""
@@ -358,6 +394,8 @@ class NativeAutoFight:
     rl_actions: int = 0
     rl_fallback: str | None = None
     missed_casts: set[tuple[str, int]] = field(default_factory=set)
+    missed_moves: set[int] = field(default_factory=set)
+    focus_retry_token: tuple[int | None, int | None] | None = None
 
     def payload(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "state": self.status, "detail": self.detail,
@@ -759,7 +797,7 @@ class Hub:
                 12: "Dofus 4", 13: "Dofus 5", 14: "Dofus 6", 15: "Shield",
                 16: "Mount", 20: "Mutation", 21: "Boost food", 22: "Bonus 1",
                 23: "Bonus 2", 24: "Malus 1", 25: "Malus 2", 26: "Roleplay buffer",
-                27: "Follower", 28: "Entity", 29: "Ride harness", 30: "Costume",
+                27: "Follower", 28: "Companion", 29: "Ride harness", 30: "Costume",
                 31: "Consumable", 32: "Dofus 7", 33: "Dofus 8", 34: "Dofus 9",
                 35: "Dofus 10", 36: "Dofus 11", 37: "Dofus 12", 38: "Plastron",
                 39: "Emblem", 40: "Talisman",
@@ -815,10 +853,12 @@ class Hub:
         self.loop_thread = threading.get_ident()
 
     def broadcast(self, type_: str, payload: Any, only_preview: bool = False) -> None:
+        recipients = [client for client in self.clients if not only_preview or client.preview]
+        if not recipients:
+            return
         text = envelope(type_, payload)
-        for c in list(self.clients):
-            if not only_preview or c.preview:
-                c.put(text)
+        for client in recipients:
+            client.put(text)
 
     def _threadsafe(self, fn, *args) -> None:
         if self.loop is not None and threading.get_ident() != self.loop_thread:
@@ -998,6 +1038,9 @@ class Hub:
         decoded: dict[str, dict[str, Any]] = {}
         if self._capture_tailer is None or self._capture_tailer.path != Path(path):
             self._capture_tailer = IncrementalCaptureFlows(path)
+        if getattr(self, "_decoder_capture_tailer", None) is not self._capture_tailer:
+            self._profile_flow_decoders = {}
+            self._decoder_capture_tailer = self._capture_tailer
         flows = self._capture_tailer.poll()
         self._capture_changed_since_poll = self._capture_tailer.changed
         now = time.monotonic()
@@ -1008,6 +1051,8 @@ class Hub:
             for profile_id in set(self._profile_live_ports.values()):
                 self._profile_last_connected[profile_id] = now
         ports = dict(self._profile_live_ports)
+        self._profile_flow_decoders = {key: decoder for key, decoder in self._profile_flow_decoders.items()
+                                       if key[0] in ports}
         previous_bindings = getattr(self, "_decoded_profile_ports", {})
         newly_bound = {port for port, profile in ports.items() if previous_bindings.get(port) != profile}
         self._decoded_profile_ports = ports
@@ -1033,7 +1078,13 @@ class Hub:
                     and flow.client_port not in changed_ports):
                 parsed = dict(cached)
             else:
-                parsed = scan_json(parse_streams(flow.server_stream, flow.client_stream, flow.packets))
+                key = (flow.client_port, flow.server_host, flow.first_seen_order)
+                decoder = self._profile_flow_decoders.setdefault(key, LiveFlowDecoder())
+                parsed = scan_json(decoder.decode(flow.server_stream, flow.client_stream, flow.packets))
+                bonuses = parsed.get("zone_bonuses")
+                receipt = getattr(flow, "zone_bonus_receipt", None)
+                if bonuses and receipt and receipt[0] == bonuses["offset"]:
+                    parsed["zone_bonuses"] = {**bonuses, "observed_at": receipt[1]}
                 parsed.update({"capture_path": path, "source": "passive_profile_flow", "profile_id": profile_id,
                                "flow": {"client_port": flow.client_port, "server": f"{flow.server_host}:{flow.server_port}",
                                         "first_seen_order": getattr(flow, "first_seen_order", 0)}})
@@ -1097,6 +1148,7 @@ class Hub:
                           or reason.startswith(("dialogue reply OCR ", "talk to "))
                           or reason == "verify resource hover target" or reason.startswith("harvest ")
                           or reason == "confirm full bank stack"
+                          or reason.startswith(("bank ", "workshop "))
                           or reason == "open fight challenge choices"
                           or reason == "end current turn" or reason == "auction price scan")
             execute = getattr(controller, "execute_combat_for_pid", None) if fast_input else None
@@ -1283,7 +1335,7 @@ class Hub:
 
     def _queue_native_ui_action(self, action: str, coro: Any, confirmation: str,
                                 expected: dict[str, Any] | None = None, *,
-                                confirm_cast: Callable[[], None] | None = None) -> dict[str, Any]:
+                                confirm_cast: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         """Schedule one already-validated native UI action from the agent API.
 
         The public intent API is deliberately synchronous so it also works from
@@ -1327,6 +1379,9 @@ class Hub:
         }
         if confirm_cast is not None and isinstance(selected.get("fight_cast_requests"), list):
             before["cast_request_offset"] = max((request["offset"] for request in selected["fight_cast_requests"]), default=-1)
+        if (expected or {}).get("fight_action") == "move" and (session := self._auto_fight.session) is not None:
+            before.update(movement_request_offset=selected.get("movement_request_offset"),
+                          pm_spent=session.pm_spent, last_action_was_move=session.last_action_was_move)
         tailer = getattr(self, "_capture_tailer", None)
         before["capture_offset"] = getattr(tailer, "_offset", None)
         before["capture_identity"] = getattr(tailer, "_identity", None)
@@ -1340,6 +1395,7 @@ class Hub:
         try:
             scheduled_profile = self._active_profile_id
             scheduled_account = self.account_manager.active_account_id
+            scheduled_auto_fight = self._auto_fight if action.startswith("fight_") else None
             scheduled_run = self._agent_goals.get(scheduled_account)
             scheduled_step = scheduled_run.steps if scheduled_run is not None else None
 
@@ -1462,7 +1518,8 @@ class Hub:
                     if owned:
                         pending.pop(pending_key, None)
                     if isinstance(error, StaleCombatCast) and action == "fight_cast":
-                        if (owned and self._auto_fight.enabled and self._active_profile_id == scheduled_profile
+                        if (pending_key not in pending and self._auto_fight is scheduled_auto_fight
+                                and self._auto_fight.enabled and self._active_profile_id == scheduled_profile
                                 and self.account_manager.active_account_id == scheduled_account):
                             self._auto_fight.clear_plan()
                             self._auto_fight.status = "waiting"
@@ -1472,6 +1529,29 @@ class Hub:
                             self._schedule_auto_fight()
                             self._send_network()
                         return
+                    if (owned and isinstance(error, WindowNotFrontmost) and action == "fight_cast"
+                            and self._auto_fight is scheduled_auto_fight and scheduled_auto_fight.enabled
+                            and scheduled_auto_fight.turn_token is not None
+                            and scheduled_auto_fight.focus_retry_token != scheduled_auto_fight.turn_token
+                            and self._active_profile_id == scheduled_profile
+                            and self.account_manager.active_account_id == scheduled_account and self.loop is not None):
+                        scheduled_auto_fight.focus_retry_token = scheduled_auto_fight.turn_token
+                        scheduled_auto_fight.clear_plan()
+                        scheduled_auto_fight.status = "waiting"
+                        scheduled_auto_fight.detail = "Rechecking the live turn after Dofus lost focus"
+                        self.bus.log("warn", "combat", f"{error}. Replanning the cast.")
+                        self.loop.call_later(.25, self._schedule_auto_fight)
+                        self._send_network()
+                        return
+                    if (owned and isinstance(error, WindowNotFrontmost) and action.startswith("fight_")
+                            and scheduled_run is not None
+                            and self._agent_goals.get(scheduled_account) is scheduled_run
+                            and self._active_profile_id == scheduled_profile
+                            and self.account_manager.active_account_id == scheduled_account):
+                        fight_context = scheduled_run.job_spec.get("quest_fight_context")
+                        if fight_context is not None:
+                            fight_context["control_failure"] = str(error)
+                            self._agent_goal_store.save(scheduled_run)
                     if action.startswith("fight_") and self._auto_fight.enabled:
                         self._auto_fight.enabled = False
                         self._auto_fight.status = "error"
@@ -1483,6 +1563,12 @@ class Hub:
                     self._combat_debug.record("action_error", {"profile": profile_id, "action": action, "error": str(error)})
                     if (action == "attack_monster_group" and isinstance(error, (MonsterPackUnavailable, OutsideAllowedArea))
                             and self._retry_unstarted_hunt(scheduled_account, scheduled_profile, scheduled_run, queued_pending)):
+                        return
+                    if (owned and isinstance(error, (MapClickObscured, OutsideAllowedArea))
+                            and self._agent_goals.get(scheduled_account) is scheduled_run
+                            and self._active_profile_id == scheduled_profile
+                            and self.account_manager.active_account_id == scheduled_account
+                            and self._retry_unconfirmed_uncover(scheduled_account, queued_pending)):
                         return
                     self._schedule_failure_screenshot(action, str(error), profile_id=profile_id, expected=expected)
                     run = self._agent_goals.get(scheduled_account)
@@ -1509,7 +1595,7 @@ class Hub:
                                                           obscured=isinstance(error, MapClickObscured))
                         run.set_state("running")
                         reason = ("outside the allowed area" if isinstance(error, OutsideAllowedArea)
-                                  else "obscured by a player")
+                                  else "obscured by a character or monster pack")
                         run.say("system", f"That map transition is {reason}. Checking other reachable routes.", kind="status")
                         self._agent_goal_store.save(run)
                         self.broadcast("agent.goal.status", self.agent_goal_payload(scheduled_account))
@@ -1538,6 +1624,30 @@ class Hub:
                     if (run is not None and run is scheduled_run and run.state == "waiting_confirmation"
                             and self._active_profile_id == scheduled_profile
                             and self.account_manager.active_account_id == scheduled_account):
+                        if owned and action == "bank_transfer" and isinstance(error, BankStackNotVerified):
+                            trip = run.job_spec.get("bank_trip") or {}
+                            transfer = trip.get("pending_transfer") or {}
+                            if "items" in transfer and not transfer.get("issued"):
+                                trip["batch_unavailable_at"] = transfer["bank_opened_offset"]
+                                trip.pop("pending_transfer")
+                                run.set_state("running")
+                                run.say("system", f"Bank selection could not be verified. Using individual transfers. {error}", kind="status")
+                                self._agent_goal_store.save(run)
+                                self.broadcast("agent.goal.status", self.agent_goal_payload(scheduled_account))
+                                if self.loop is not None:
+                                    self.loop.create_task(self._advance_agent_goal(scheduled_account))
+                                return
+                            if (trip.get("direction") == "deposit" and trip.get("threshold") is not None
+                                    and not transfer.get("issued") and transfer.get("uid") is not None):
+                                trip.setdefault("unverified_stacks", []).append(transfer["uid"])
+                                trip.pop("pending_transfer")
+                                run.set_state("running")
+                                run.say("system", f"Could not verify {transfer['name']}. Trying other stacks.", kind="status")
+                                self._agent_goal_store.save(run)
+                                self.broadcast("agent.goal.status", self.agent_goal_payload(scheduled_account))
+                                if self.loop is not None:
+                                    self.loop.create_task(self._advance_agent_goal(scheduled_account))
+                                return
                         if action in {"quest_vendor_purchase", "quest_vendor_review_talk"} and isinstance(error, NpcPurchaseUnavailable):
                             interaction = run.job_spec.get("vendor_acquisition") or {}
                             if action == "quest_vendor_purchase" and not interaction.get("talk_attempted"):
@@ -2090,6 +2200,98 @@ class Hub:
             return job, ""
         return None, "No verified reachable source for " + ", ".join(item["resource"] for item in missing) + "."
 
+    async def _prepare_guide_dungeon_hunt(self, run: AgentGoalRun, plan: dict, state: WorldState,
+                                          result: dict, blocker: str | None) -> bool:
+        from .world.guide_actions import guide_dungeon_destination
+        from .world.quest_execution import quest_kill_targets
+
+        if blocker not in {None, "auction"}:
+            return False
+        quest = self._quest_executor.preferred_quest(plan) or {}
+        guide = run.job_spec.get("guide_context") or {}
+        if not quest or guide.get("quest_id") != quest.get("quest_id"):
+            return False
+        objectives = quest.get("objectives") or ()
+        current = next((objective for objective in objectives
+                        if objective.get("protocol_observed") is True and not objective.get("reached")), None)
+        if not current or current.get("map_id") or current.get("type_id") != 6:
+            return False
+        targets = quest_kill_targets(quest, self._game_data.monster_name, include_parallel=True)
+        if not targets:
+            return False
+        steps = [line["text"] for stop in (guide.get("guide") or {}).get("route") or ()
+                 for line in stop.get("instructions") or () if line.get("text")]
+        if not steps:
+            return False
+        dungeon = guide_dungeon_destination(steps, self._game_data.dungeon_named)
+        if not dungeon or any(not any(set(dungeon["rooms"]).intersection(habitat.get("map_ids") or ())
+                                      for habitat in self._game_data.monster_habitats(target["name"])["habitats"])
+                              for target in targets):
+            return False
+        level = state.character.get("level")
+        # A walkthrough may send players into a dungeon even though the
+        # journal accepts the same monster IDs in other fights.
+        if type(level) is int and state.map_id not in dungeon["rooms"]:
+            ids = {target["monster_id"] for target in targets}
+            server_id = state.character.get("server_id")
+            sightings = self._map_observation_store.monster_counts(ids, server_id)
+            favourable = self._map_observation_store.monster_counts(ids, server_id, max_total_level=2 * level)
+            rooms = self._game_data.dungeon_room_maps()
+            options = []
+            for map_id, count in sightings.items():
+                if map_id in rooms:
+                    continue
+                position = self._map_assets.position(map_id) or {}
+                subarea_id = position.get("sub_area_id")
+                if subarea_id is None:
+                    continue
+                label = self._game_data.subarea_info(subarea_id).get("subarea_name")
+                route = self.world_route_payload(map_id, result) if map_id != state.map_id else {}
+                if label and (map_id == state.map_id or (route.get("found") and
+                              (route.get("execution") or {}).get("ready") and route_access_weapons(route, result) == set())):
+                    options.append((not favourable.get(map_id), int(route.get("hops") or 0), -count, map_id, label))
+            if options and blocker is None:
+                _, _, _, map_id, label = min(options)
+                run.job_spec.pop("quest_dungeon", None)
+                run.job_spec.pop("planned_goal_route", None)
+                run.job_spec["quest_subgoal"] = {
+                    "source": "quest kill objectives", "target_kind": "monster", "region": label,
+                    "target_quantity": 1, "min_pack_size": 1, "map_memory": {},
+                    "quest_id": quest["quest_id"], "step_id": quest["step_id"],
+                    "objective_id": current["objective_id"], "quest_kill_targets": targets,
+                    "potential_drop_monster_ids": sorted(ids),
+                    "habitat_verified": True,
+                    "habitat_map_ids": sorted(option[3] for option in options if option[4] == label),
+                    "observed_non_dungeon_hunt": True,
+                    "regional_target_map": map_id,
+                }
+                self._focus_quest_objective(run, quest, current)
+                run.say("system", f"Quest hunt: using observed packs in {label} outside the dungeon rooms.", kind="status")
+                return False
+        if type(level) is int and level < dungeon["min_level"]:
+            run.set_state("paused", error=f"{dungeon['name']} requires level {dungeon['min_level']}")
+            return True
+        scope = {"quest_id": quest["quest_id"], "step_id": quest["step_id"], "map_id": dungeon["entrance"]}
+        keys = dungeon["keys"]
+        inventory = state.inventory
+        stock = ingredient_stock(inventory)
+        keyring = {effect.get("value") for item in inventory.get("objects") or ()
+                   for effect in item.get("effects") or () if effect.get("action") == 814}
+        purchase = run.job_spec.get("quest_resource_purchase") or {}
+        if state.map_id not in dungeon["rooms"] and state.map_id != dungeon["entrance"]:
+            missing = [{"item_id": key["id"], "missing": key["quantity"] - stock.get(key["id"], 0)}
+                       for key in keys if stock.get(key["id"], 0) < key["quantity"] and key["id"] not in keyring]
+            if (missing or purchase.get("scope") == scope) and await self._advance_quest_resource_purchase(
+                    run, result, missing, scope):
+                return True
+        checkpoint = run.job_spec.get("quest_dungeon") or {}
+        if (checkpoint.get("quest_id"), checkpoint.get("step_id")) != (quest["quest_id"], quest["step_id"]):
+            run.job_spec["quest_dungeon"] = {**dungeon, "quest_id": quest["quest_id"], "step_id": quest["step_id"],
+                "hunt_objectives": [item["objective_id"] for item in targets], "boss_map": None,
+                "boss_objective": None, "discovery_map": None, "wins": []}
+            self._focus_quest_objective(run, quest, current)
+        return False
+
     def _advance_quest_dungeon(self, run: AgentGoalRun, plan: dict, state: WorldState, result: dict) -> bool:
         """Use the installed dungeon sequence when quest maps are absent from the world graph."""
         quest = self._quest_executor.preferred_quest(plan) or {}
@@ -2117,7 +2319,8 @@ class Hub:
         if not checkpoint:
             return False
         inside = state.map_id in {*checkpoint["rooms"], checkpoint["discovery_map"]}
-        fighting_objective = (current["objective_id"] == checkpoint["boss_objective"]
+        fighting_objective = (current["objective_id"] in (checkpoint.get("hunt_objectives") or ())
+                              or current["objective_id"] == checkpoint["boss_objective"]
                               or (current.get("type_id") == 4 and current.get("map_id") == checkpoint["discovery_map"]
                                   and state.map_id != checkpoint["discovery_map"]))
         if not inside and not fighting_objective:
@@ -2206,6 +2409,14 @@ class Hub:
             groups = [actor for actor in state.actors.values() if actor.kind == "monster_group" and actor.cell is not None
                       and (state.map_id != checkpoint["boss_map"] or any(
                           member.get("monster_id") == checkpoint["boss_id"] for member in actor.metadata.get("members") or ()))]
+            if groups and checkpoint.get("hunt_objectives") and not checkpoint.get("pending_fight"):
+                plausible = [actor for actor in groups if pack_assessment(
+                    state.character, {"members": actor.metadata.get("members")}, include_health_risk=False,
+                )["risk"] != "high_risk"]
+                if not plausible:
+                    run.set_state("paused", error="all visible dungeon packs exceed the ordinary quest hunt level limit")
+                    return True
+                groups = plausible
             if groups and state.dialog is None and not checkpoint.get("pending_fight"):
                 ready, reason = AttackExecutor.fight_readiness(state)
                 if not ready:
@@ -2230,6 +2441,25 @@ class Hub:
         if dialog:
             current_stage = dialog.get("current") or {}
             options = current_stage.get("options") or ()
+            question = norm(current_stage.get("text") or "")
+            if not inside and state.map_id == entrance:
+                # The dungeon entrance offers the same Yes/No labels for
+                # different prompts. Bind consent to the actual question and
+                # check the requested entry item against current inventory.
+                confirm_key = has_key and re.search(r"\butiliser (?:une|la|ta|votre) cl(?:e|ef)\b", question)
+                confirm_keyring = has_keyring and re.search(r"\butiliser (?:le|ton|votre) trousseau\b", question)
+                if (confirm_key or confirm_keyring) and re.search(r"\b(?:pour|d')\s*entrer\b", question):
+                    affirmative = [option for option in options if norm(option.get("text") or "").rstrip(".") == "oui"]
+                    negative = [option for option in options if norm(option.get("text") or "").rstrip(".") == "non"]
+                    if len(options) == 2 and len(affirmative) == len(negative) == 1:
+                        choice = affirmative[0]
+                        return dispatch("choose_dialogue_reply", {"reply_id": choice["reply_id"]},
+                                        "confirm use of the verified dungeon entry item")
+            if len(options) == 1:
+                choice = options[0]
+                text = norm(choice.get("text") or "").rstrip(".…")
+                if re.fullmatch(r"(?:continuer|poursuivre) la (?:discussion|conversation)", text):
+                    return dispatch("choose_dialogue_reply", {"reply_id": choice["reply_id"]}, choice["text"])
             resume_room = any(str(param) in {str(room) for room in rooms}
                               for param in current_stage.get("params") or ())
             scored = []
@@ -2238,7 +2468,8 @@ class Hub:
                 if not inside:
                     priority = (3 if (re.match(r"^reprendre\b", text)
                                       or (resume_room and re.match(r"^retourner dans cette salle\b", text))) else
-                                2 if has_key and re.match(r"^(?:donner\b|confirmer l'utilisation\b).*\b(?:clef|cle)\b", text) else
+                                2 if has_key and re.match(r"^(?:donner\b|utiliser\b|confirmer l'utilisation\b).*\b(?:clef|cle)\b", text)
+                                and "trousseau" not in text else
                                 1 if has_keyring and re.match(r"^(?:utiliser\b|confirmer l'utilisation\b).*\btrousseau\b", text) else 0)
                 else:
                     priority = int(bool(re.match(r"^(?:quitter|sortir)\b", text) if not fighting_objective
@@ -2252,7 +2483,8 @@ class Hub:
                     return dispatch("choose_dialogue_reply", {"reply_id": choice["reply_id"]}, choice["text"])
             if not inside and inventory.get("observed") is True and not (has_key or has_keyring):
                 raise ValueError(f"No saved room or usable key for {checkpoint['name']}")
-            raise ValueError(f"No verified dungeon reply for {checkpoint['name']} at the current stage")
+            # Unknown dialogue stages go to the usual guide-aware resolver.
+            return False
 
         npcs = [actor for actor in state.actors.values() if actor.kind == "npc" and actor.cell is not None]
         if len(npcs) > 1 and inside and not fighting_objective:
@@ -2975,7 +3207,8 @@ class Hub:
             return f"Buy {args['quantity']} × {name}"
         return action.replace("_", " ").capitalize()
 
-    def _record_quest_action_confirmation(self, account_id: int, pending: NativePendingAction) -> None:
+    def _record_quest_action_confirmation(self, account_id: int, pending: NativePendingAction,
+                                          payload: dict | None = None) -> None:
         run = self._agent_goals.get(account_id)
         route_reply = run.job_spec.get("guide_route_reply_pending") if run is not None else None
         if (route_reply and pending.action == "choose_dialogue_reply"
@@ -2987,6 +3220,17 @@ class Hub:
             turn = attempt["turns"][-1]
             if pending.expected.get("reply_id") == turn["reply_id"]:
                 turn["confirmed"] = True
+                dialogue = (payload or {}).get("dialog") or {}
+                stage = (dialogue.get("stages") or [dialogue])[-1]
+                next_message_id = stage.get("message_id")
+                if ((payload or {}).get("map_id") == attempt.get("map_id")
+                        and dialogue.get("actor_id") == attempt.get("actor_id")
+                        and next_message_id is not None and next_message_id != turn["message_id"]):
+                    turn["next_message_id"] = next_message_id
+                elif payload is not None and not dialogue and pending.before.get("dialog"):
+                    turn["terminal_receipt"] = {key: pending.before.get(key) for key in
+                                                ("character_id", "client_port", "fight_last_offset")}
+                    turn["terminal_receipt"]["at"] = time.time()
         if pending.quest_timeline is None:
             return
         if (pending.action == "navigate_to_map" and pending.expected.get("target_map_id") is not None
@@ -3147,7 +3391,7 @@ class Hub:
                 "run": run_view}
 
     async def start_workflow(self, title: str, steps: list[dict[str, Any]], *, bank_at_pods=None,
-                             use_bank_for_crafts=False, duration_minutes=None) -> dict[str, Any]:
+                             use_bank_for_crafts=False, duration_minutes=None, then_professions=None) -> dict[str, Any]:
         """Start a durable ordered job without inventing in-game quests."""
         if duration_minutes is not None and (type(duration_minutes) is not int or not 1 <= duration_minutes <= 1440):
             raise ValueError("workflow duration must be between 1 and 1440 minutes")
@@ -3190,8 +3434,38 @@ class Hub:
                     raise ValueError(f"resources are not gatherable in {step['region']}: {sorted(missing)}")
             if step["type"] == "craft" and not self._game_data.recipe_info(step["item_id"]):
                 raise ValueError(f"no installed recipe for item {step['item_id']}")
+            if step["type"] == "forgemage_train":
+                skill = self._game_data._table("skills").get(step["skill_id"]) or {}
+                if not skill.get("isForgemagus") or not self._map_assets.position(step["workshop_map_id"]):
+                    raise ValueError("the forgemagie skill or workshop is unknown")
+                step["job_id"] = skill["parentJobId"]
+                step["name"] = self._game_data.job_name(step["job_id"])
+            if step["type"] == "forgemage":
+                skill = self._game_data._table("skills").get(step["skill_id"]) or {}
+                equipment = self._game_data.item_info(step["item_id"])
+                rune = self._game_data.item_info(step["rune_id"])
+                if (not skill.get("isForgemagus")
+                        or equipment.get("type_id") not in skill.get("modifiableItemTypeIds", ())
+                        or rune.get("type_id") != 78 or not self._map_assets.position(step["workshop_map_id"])):
+                    raise ValueError("the equipment, rune or workshop is incompatible with the installed forgemagie skill")
+                effects = self._game_data.item_effect_actions(step["rune_id"])
+                if len(effects) != 1 or effects[0] not in self._game_data.item_effect_actions(step["item_id"]):
+                    raise ValueError("the rune must match an existing effect on the equipment")
+                effect = self._game_data._table("effects").get(effects[0]) or {}
+                characteristic = self._game_data._table("characteristics").get(effect.get("characteristic")) or {}
+                if not (label := self._game_data._texts().get(characteristic.get("nameId"))):
+                    raise ValueError("the rune has no verified characteristic label")
+                step["characteristic"] = label
+                step["job_id"] = skill["parentJobId"]
+                step["name"] = f"{rune['name']} on {equipment['name']}"
         account_id = self.account_manager.active_account_id
         job_spec = {"workflow": workflow, "on_complete": "leave_open"}
+        if then_professions is not None:
+            job_spec["then_professions"] = self._profession_run_spec(then_professions)
+            previous = self._agent_goals.get(account_id) or self._agent_goal_store.load(account_id)
+            memory = previous.job_spec.get("bank_memory") if previous else None
+            if memory and memory["character_id"] == job_spec["then_professions"]["character_id"]:
+                job_spec["bank_memory"] = memory
         if duration_minutes is not None:
             now = time.time()
             job_spec.update(started_at=now, ends_at=now + duration_minutes * 60, duration_minutes=duration_minutes)
@@ -3221,6 +3495,9 @@ class Hub:
 
     def _make_profession_plan(self, targets, region, result, *, samples=(), unmeasured=(), bank_memory=None,
                               bank_at_pods=None, deferred_resources=()):
+        from .world.profession_guide import MIN_FARM_RATE, ProfessionGuide
+        from .world.profession_guide_api import guide_catalog
+
         scope = self._game_data.region_scope(region)
         if not scope.get("found"):
             raise ValueError(scope["reason"])
@@ -3232,6 +3509,13 @@ class Hub:
         cell = character.get("cell")
         zone = self._world_graph_zone(map_id, cell) if map_id is not None else None
         recipes, gathering = self._game_data.profession_catalog()
+        catalog = guide_catalog(self._game_data)
+        hunter_level = next((row["level"] for row in result.get("jobs") or () if row.get("job_id") == 41), 0)
+        gear = [obj for obj in (result.get("inventory") or {}).get("objects", ())
+                if obj.get("position") in (1, 63) and isinstance(obj.get("gid"), int)
+                and (795 in self._game_data.item_effect_actions(obj["gid"])
+                     or any(effect.get("action") == 795 for effect in obj.get("effects") or ()))]
+        weapon = min(gear, key=lambda row: (row["position"] != 1, row["gid"]), default=None)
         observed_samples = receipt_xp_samples(result.get("profession_events") or (), gathering,
                                               {recipe["result_id"]: recipe["job_id"] for recipe in recipes})
         sample_keys = ("kind", "item_id", "job_id", "level")
@@ -3292,6 +3576,44 @@ class Hub:
             return list(choices.values())
 
         @lru_cache(maxsize=None)
+        def hunt_sources(gid):
+            candidate_maps = []
+            if gid in deferred_resources:
+                return candidate_maps
+            for zone, monsters in catalog.drop_zones(gid).items():
+                subarea = catalog.subareas[zone]
+                if subarea.get("dungeonId", -1) > 0 or subarea.get("level", 0) > (character.get("level") or 0):
+                    continue
+                eligible = {monster: (rate, unlock) for monster, (rate, condition) in monsters.items()
+                            if rate >= MIN_FARM_RATE
+                            and (unlock := ProfessionGuide.drop_unlock(condition)) is not None
+                            and (not unlock or (weapon and hunter_level >= unlock))}
+                if not eligible:
+                    continue
+                label = self._game_data.subarea_info(zone).get("subarea_name")
+                if not label:
+                    continue
+                counts = self._map_observation_store.monster_counts(set(eligible), character.get("server_id"))
+                maps = set(subarea.get("mapIds") or ())
+                observed = maps.intersection(counts)
+                if (map_id in maps and any(member.get("monster_id") in eligible
+                    for pack in result.get("groups") or () for member in pack.get("members") or ())):
+                    observed.add(map_id)
+                if not observed:
+                    continue
+                requiring_weapon = all(unlock for _, unlock in eligible.values())
+                allowed = {monster: rate for monster, (rate, unlock) in eligible.items()
+                           if requiring_weapon or not unlock}
+                for destination in sorted(observed, key=lambda mid: (mid != map_id, -counts.get(mid, 0), mid))[:3]:
+                    candidate = {"map_id": destination, "region": label, "evidence": "observed_drop_habitat",
+                                 "drop_rate": max(allowed.values()) / 100, "monster_ids": sorted(allowed),
+                                 "penalty": 0 if destination in region_maps else 8}
+                    if requiring_weapon:
+                        candidate["required_weapon_gid"] = weapon["gid"]
+                    candidate_maps.append(candidate)
+            return candidate_maps
+
+        @lru_cache(maxsize=None)
         def bank_hops(origin):
             position = (result.get("map_position") if origin == map_id else self._map_assets.position(origin)) or {}
             area = position.get("area_name")
@@ -3309,26 +3631,29 @@ class Hub:
                                      route=route, item_info=lru_cache(maxsize=None)(self._game_data.item_info),
                                      job_name=self._game_data.job_name, region=region, map_id=map_id,
                                      samples=samples, unmeasured=unmeasured, bank=observed_bank, bank_hops=bank_hops,
-                                     bank_at_pods=bank_at_pods)
+                                     bank_at_pods=bank_at_pods, hunt_sources=hunt_sources)
         plan["region"] = region
         plan["bank_stock_evidence"] = ("live" if bank_stock(result.get("storage") or {}) is not None else
                                       "previous_visit" if observed_bank is not None else "unknown")
         return plan
 
-    async def start_profession_progression(self, payload):
+    def _profession_run_spec(self, payload, previous=None):
         targets, region, pods = self._profession_options(payload)
+        old = (previous.job_spec.get("profession_goal") or {}) if previous is not None else {}
+        character = (self._selected_result().get("character") or {}).get("entity_id")
+        saved = old if old.get("character_id") == character else {}
+        return {"targets": targets, "region": region, "bank_at_pods": pods, "revision": 0,
+                "character_id": character, "samples": list(saved.get("samples") or ()), "unmeasured": []}
+
+    async def start_profession_progression(self, payload):
         account = self.account_manager.active_account_id
         previous = self._agent_goals.get(account) or self._agent_goal_store.load(account)
         if previous is not None and previous.state in {"running", "waiting_confirmation"}:
             raise ValueError("pause the active job before starting a profession plan")
         if not self.action_status_payload()["idle"]:
             raise ValueError("wait for the current game action to finish")
-        old = (previous.job_spec.get("profession_goal") or {}) if previous is not None else {}
-        character = (self._selected_result().get("character") or {}).get("entity_id")
-        saved = old if old.get("character_id") == character else {}
-        profession = {"targets": targets, "region": region, "bank_at_pods": pods, "revision": 0,
-                      "character_id": character, "samples": list(saved.get("samples") or ()), "unmeasured": []}
-        goal = ", ".join(f"{self._game_data.job_name(job)} level {target}" for job, target in targets.items())
+        profession = self._profession_run_spec(payload, previous)
+        goal = ", ".join(f"{self._game_data.job_name(job)} level {target}" for job, target in profession["targets"].items())
         run = AgentGoalRun(account, f"Profession progression · {goal}", job_kind="supervisor",
                            job_spec={"profession_goal": profession,
                                      "workflow": {"title": "Profession progression", "steps": [], "current_index": 0},
@@ -3347,29 +3672,46 @@ class Hub:
         monster = payload.get("monster")
         region = payload.get("region")
         duration = payload.get("duration_minutes")
+        ends_at = payload.get("ends_at")
         stop_on_defeat = payload.get("stop_on_defeat", False)
+        lower_level_on_defeat = payload.get("lower_level_on_defeat", True)
         bonus = payload.get("challenge_bonus")
         alternatives = payload.get("solo_alternatives", [])
         target_match = payload.get("target_match", "exact")
         unbounded_levels = payload.get("unbounded_levels", False)
         collect_well_water = payload.get("collect_well_water", True)
+        fight_hp_percent = payload.get("fight_hp_percent", 100)
+        on_complete = payload.get("on_complete", "leave_open")
         if (not all(isinstance(value, str) and value.strip() for value in (goal, region))
                 or monster is not None and (not isinstance(monster, str) or not monster.strip())):
             raise ValueError("goal and region are required; monster must be a name when specified")
-        if type(stop_on_defeat) is not bool:
-            raise ValueError("stop_on_defeat must be a boolean")
-        if (bonus not in ("xp", "loot") or
-                (duration is not None or not stop_on_defeat) and (type(duration) is not int or not 1 <= duration <= 1440)):
-            raise ValueError("provide a duration in minutes or enable stop_on_defeat, and choose xp or loot challenges")
+        if type(stop_on_defeat) is not bool or type(lower_level_on_defeat) is not bool:
+            raise ValueError("defeat policies must be boolean")
+        now = int(time.time())
+        if ends_at is not None and (duration is not None or type(ends_at) is not int or not now < ends_at <= now + 86400):
+            raise ValueError("provide a deadline within 24 hours without a duration")
+        if (bonus not in ("xp", "loot", "drop") or ends_at is None
+                and (duration is not None or not stop_on_defeat) and (type(duration) is not int or not 1 <= duration <= 1440)):
+            raise ValueError("provide a deadline or duration or enable stop_on_defeat, and choose xp or loot challenges")
+        if bonus == "loot":
+            bonus = "drop"
         if not isinstance(alternatives, list) or not all(isinstance(name, str) and name.strip() for name in alternatives):
             raise ValueError("solo alternatives must be monster names")
         limits = validated_farming_limits(payload.get("limits"))
+        preferred_total_level = payload.get("preferred_total_level")
+        if preferred_total_level is not None and (type(preferred_total_level) is not int
+                                                   or not 1 <= preferred_total_level <= 1600):
+            raise ValueError("the preferred total monster level must be between 1 and 1600")
         if target_match not in ("exact", "family"):
             raise ValueError("target_match must be exact or family")
         if type(unbounded_levels) is not bool or (unbounded_levels and limits["max_level"] is not None):
             raise ValueError("unbounded_levels requires an empty upper level limit")
         if type(collect_well_water) is not bool:
             raise ValueError("collect_well_water must be true or false")
+        if type(fight_hp_percent) is not int or not 1 <= fight_hp_percent <= 100:
+            raise ValueError("fight_hp_percent must be an integer from 1 to 100")
+        if on_complete not in {"leave_open", "quit_game"}:
+            raise ValueError("invalid action after completion")
         account_id = self.account_manager.active_account_id
         previous = self._agent_goals.get(account_id) or self._agent_goal_store.load(account_id)
         if previous is not None and previous.goal == goal and previous.job_spec.get("classification_source") == "structured":
@@ -3383,21 +3725,24 @@ class Hub:
                 or result.get("map_id") is None or self._network_status.get("state") != "listening"
                 or (result.get("fight") or {}).get("active") or not self.action_status_payload()["idle"]):
             raise ValueError("wait for the selected character's live map and idle game controls")
-        now = int(time.time())
         spec = farming_job_spec("", now=now)
         spec.update({
             "target_kind": "monster", "resource": None, "monster": monster.strip() if monster else None,
-            "region": region.strip(), "duration_minutes": duration, "ends_at": now + duration * 60 if duration is not None else None,
-            "stop_on_defeat": stop_on_defeat,
+            "region": region.strip(), "duration_minutes": duration,
+            "ends_at": now + duration * 60 if duration is not None else ends_at,
+            "stop_on_defeat": stop_on_defeat, "lower_level_on_defeat": lower_level_on_defeat,
             "classification_source": "structured", "parse_source": "structured",
             "challenge_bonus": bonus, "challenge_bonus_source": "user", "target_only_packs": bool(monster),
             "target_match": target_match, "unbounded_levels": unbounded_levels,
             "collect_well_water": collect_well_water,
+            "fight_hp_percent": fight_hp_percent,
+            "preferred_total_level": preferred_total_level,
             "solo_alternative_monsters": sorted({name.strip() for name in alternatives}),
-            "stats": {"fights": 0, "wins": 0, "kamas": 0}, "on_complete": "leave_open",
+            "stats": {"fights": 0, "wins": 0, "kamas": 0}, "on_complete": on_complete,
             "completion_profile_id": self._active_profile_id,
         })
         apply_farming_limits(spec, limits)
+        spec["initializing"] = True
         run = AgentGoalRun(account_id, goal, job_kind="farming", job_spec=spec)
         run.say("user", goal, kind="goal")
         self._register_agent_goal(run)
@@ -3405,7 +3750,14 @@ class Hub:
         self._ensure_farming_watchdog(account_id, run)
         self._agent_goal_store.save(run)
         self.broadcast("agent.goal.status", self.agent_goal_payload(account_id))
-        await self._advance_agent_goal(account_id)
+        try:
+            await self._dismiss_visible_main_menu(self._active_profile_id)
+        finally:
+            spec.pop("initializing", None)
+            if self._agent_goals.get(account_id) is run:
+                self._agent_goal_store.save(run)
+        if self._agent_goals.get(account_id) is run and run.state == "running":
+            await self._advance_agent_goal(account_id)
         return self.agent_goal_payload(account_id)
 
     async def start_agent_goal(self, goal: str, on_complete: str = "leave_open") -> dict[str, Any]:
@@ -3530,13 +3882,14 @@ class Hub:
                 and checkpoint.job_spec["guide_goal"].get("target_quest_id") == target_quest_id):
             checkpoint.job_spec["guide_goal"]["quest_ids"] = quest_ids
             checkpoint.job_spec["guide_goal"]["start_only_ids"] = start_only
+            checkpoint.job_spec["guide_goal"]["milestone_version"] = GUIDE_MILESTONE_VERSION
             checkpoint.set_state("paused")
             self._register_agent_goal(checkpoint)
             self._agent_goal_store.save(checkpoint)
             return await self.resume_agent_goal(account_id)
         run = AgentGoalRun(account_id, guide["name"], job_kind="questing", job_spec={
             "guide_goal": {"id": guide_id, "character_id": character_id, "quest_ids": quest_ids,
-                           "start_only_ids": start_only,
+                           "start_only_ids": start_only, "milestone_version": GUIDE_MILESTONE_VERSION,
                            **({"target_quest_id": target_quest_id} if target_quest_id is not None else {})},
             "classification_source": "ganymede",
             "completion_profile_id": self._active_profile_id,
@@ -3645,6 +3998,21 @@ class Hub:
         self.broadcast("agent.goal.status", self.agent_goal_payload(account_id))
         return self.agent_goal_payload(account_id)
 
+    def set_farming_priority_monsters(self, goal: str, names: list[str]) -> dict[str, Any]:
+        account_id = self.account_manager.active_account_id
+        run = self._agent_goals.get(account_id)
+        if (run is None or run.goal != goal or run.job_kind != "farming"
+                or run.job_spec.get("target_kind") != "monster"
+                or run.state not in {"running", "waiting_confirmation", "paused", "error"}):
+            raise ValueError("select the matching monster-farming goal first")
+        if not isinstance(names, list) or not all(isinstance(name, str) and norm(name) for name in names):
+            raise ValueError("priority monsters must be a list of names")
+        run.job_spec["priority_monsters"] = sorted({name.strip() for name in names}, key=norm)
+        self._agent_goal_store.save(run)
+        status = self.agent_goal_payload(account_id)
+        self.broadcast("agent.goal.status", status)
+        return status
+
     def set_farming_target_only(self, enabled: bool, account_id: int | None = None, *,
                                 solo_alternatives: list[str] | None = None) -> dict[str, Any]:
         """Require every member of a targeted monster pack to match the target."""
@@ -3717,7 +4085,8 @@ class Hub:
                         task.cancel()
                 self.bus.log("info", "agent", f"cancelled pending {cancelled.action} while pausing goal")
                 travel = cancelled.expected.get("client_travel") or {}
-                if travel.get("submitted") and self.loop is not None:
+                harvest_queue = cancelled.expected.get("harvest_queue") or {}
+                if (travel.get("submitted") or harvest_queue.get("sent")) and self.loop is not None:
                     self.loop.create_task(self._stop_client_travel(account_id, profile_id, run, cancelled))
         if self._auto_fight_task is not None and not self._auto_fight_task.done():
             self._auto_fight_task.cancel()
@@ -3785,15 +4154,32 @@ class Hub:
         self.broadcast("agent.goal.status", payload)
         return payload
 
-    async def resume_agent_goal(self, account_id: int | None = None, *, bank_at_pods: int | None = None) -> dict[str, Any]:
+    async def resume_agent_goal(self, account_id: int | None = None, *, bank_at_pods: int | None = None,
+                                retry_drop_matchup: str | None = None) -> dict[str, Any]:
         account_id = self.account_manager.active_account_id if account_id is None else int(account_id)
         getattr(self, "_farming_reward_verified", {}).pop(account_id, None)
         run = self._agent_goals.get(account_id)
         if run is None:
             raise ValueError("no agent goal to resume")
         proof = run.job_spec.get("quest_defeat_evidence") or {}
+        if self._reconcile_dialogue_defeat(run, proof, self._selected_result()):
+            run.job_spec.pop("quest_defeat_evidence", None)
+            self._agent_goal_store.save(run)
+            proof = {}
         job = run.job_spec.get("quest_subgoal") or {}
-        if (job.get("source") == "quest delivery"
+        if retry_drop_matchup is not None:
+            matchups = job.get("drop_matchups") or {}
+            if (not isinstance(retry_drop_matchup, str) or run.state != "paused"
+                    or job.get("source") != "quest delivery" or matchups.get(retry_drop_matchup) != "defeat"):
+                raise ValueError("the reviewed matchup must be excluded in the paused quest hunt")
+            del matchups[retry_drop_matchup]
+            for entry in (job.get("map_memory") or {}).values():
+                if entry.get("exhausted_reason") == "visible drop packs match a confirmed defeat; scouting for another matchup":
+                    entry.pop("cooldown_until", None)
+            job.pop("regional_target_map", None)
+            run.say("system", "Reopened the reviewed fight matchup.", kind="status")
+            self._agent_goal_store.save(run)
+        elif (job.get("source") == "quest delivery" and not proof.get("control_failure")
                 and all(proof.get(key) is not None and proof[key] == job.get(key)
                         for key in ("quest_id", "step_id", "objective_id"))):
             recent_map = str(job.get("last_observed_farming_map"))
@@ -4024,6 +4410,8 @@ class Hub:
         if profile_pending is not None and profile_pending.action == "navigate_to_map":
             self._profile_native_pending.pop(profile_id or "", None)
             self.bus.log("info", "agent", "discarded stale profile map route before goal resume")
+        if run.job_spec.get("profession_goal"):
+            run.job_spec["check_profession_overlay"] = True
         run.set_state("running")
         self._ensure_farming_watchdog(account_id, run)
         self._agent_goal_store.save(run)
@@ -4493,7 +4881,8 @@ class Hub:
             if run is None or run.state != "waiting_confirmation":
                 return
             if run.job_kind != "farming" and not any(run.job_spec.get(key)
-                    for key in ("quest_subgoal", "workflow", "bank_trip", "obscured_route_retry_at", "quest_dungeon", "guide_collection")):
+                    for key in ("quest_subgoal", "workflow", "bank_trip", "obscured_route_retry_at", "quest_dungeon",
+                                "guide_collection", "dialogue_branch_retry", "open_quest_dialogue")):
                 return
             run.set_state("running")
             self._agent_goal_store.save(run)
@@ -4608,7 +4997,8 @@ class Hub:
 
     def _reachable_quest_habitat(self, targets: list[dict], result: dict,
                                  excluded_regions: set[str] | None = None,
-                                 allow_interiors: bool = False, *, allow_other_areas: bool = False) -> dict | None:
+                                 allow_interiors: bool = False, *, allow_other_areas: bool = False,
+                                 plan_quest_gates: bool = False) -> dict | None:
         """Rank actual reachable habitat maps, not just subarea monster counts."""
         excluded = {str(name).casefold() for name in (excluded_regions or set())}
         by_id: dict[int, dict] = {}
@@ -4635,19 +5025,45 @@ class Hub:
                 if not allow_interiors and (self._map_assets.position(int(map_id)) or {}).get("world_map") == -1:
                     continue
                 if int(map_id) == result.get("map_id"):
-                    hops, weapon = 0, None
+                    hops, weapon, quests = 0, None, frozenset()
                 else:
                     route = self.world_route_payload(int(map_id), result)
                     if not route.get("found") or not (route.get("execution") or {}).get("ready"):
                         continue
                     hops = int(route.get("hops") or 0)
-                    weapons = route_access_weapons(route, result)
-                    if weapons is None or len(weapons) > 1:
+                    access = route_access_requirements(route, result, plan_quests=plan_quest_gates)
+                    if access is None or len(access[0]) > 1:
                         continue
+                    weapons, quests = access
                     weapon = next(iter(weapons), None)
-                options.append((is_dungeon, other_area, -len(habitat["matches"]), hops, int(map_id),
-                                {**habitat, "entry_weapon_gid": weapon, "entry_map_id": int(map_id)}))
-        return min(options, key=lambda item: item[:5])[5] if options else None
+                options.append((is_dungeon, len(quests), other_area, -len(habitat["matches"]), hops, int(map_id),
+                                {**habitat, "entry_weapon_gid": weapon, "entry_map_id": int(map_id),
+                                 "entry_quest_ids": sorted(quests)}))
+        return min(options, key=lambda item: item[:-1])[-1] if options else None
+
+    def _hunt_route_unlock(self, quest_ids: list[int], result: dict) -> int | None:
+        """Pick an available gate quest with a reachable starter or a live journal entry."""
+        journal = result.get("quests") or {}
+        active = {row.get("quest_id") for row in journal.get("active") or ()}
+        allowed = guide_quest_availability(self._game_data, result)
+        candidates = []
+        for quest_id in quest_ids:
+            if quest_id in active:
+                candidates.append((0, quest_id))
+                continue
+            info = self._game_data.quest_record(quest_id)
+            level = (result.get("character") or {}).get("level")
+            if not allowed(quest_id) or not info.get("name") or type(level) is not int or level < (info.get("level_min") or 0):
+                continue
+            for start in self._quest_start_positions(info, result):
+                target = int(start["mapId"])
+                if target == result.get("map_id"):
+                    candidates.append((0, quest_id))
+                    break
+                route = self.world_route_payload(target, result)
+                if (route.get("execution") or {}).get("ready") and route_access_weapons(route, result) == frozenset():
+                    candidates.append((int(route.get("hops") or 0), quest_id))
+        return min(candidates)[1] if candidates else None
 
     async def _advance_quest_habitat_access(self, run: AgentGoalRun, job: dict, result: dict) -> bool:
         """Resolve equipment gates before handing the route to the hunting runner."""
@@ -4725,14 +5141,16 @@ class Hub:
         if type(cash) is not int or cash <= 0:
             raise ValueError("the current kamas balance is unavailable")
         budget = run.job_spec.setdefault("quest_purchase_budget", {"capital": cash, "committed": 0})
+        budget["committed"] = max(budget["committed"], budget["capital"] - cash)
         if not within_purchase_budget(total, budget["capital"], cash, budget["committed"]):
             raise ValueError(f"{total:,} kamas would exceed the remaining 10% quest purchase budget")
         budget["committed"] += total
         self._agent_goal_store.save(run)
 
     async def _buy_auction_access_item(self, run: AgentGoalRun, purchase: dict, gid: int, name: str) -> None:
-        from .world.auction_purchase import (auction_search_point, cheapest_listing, purchase_confirmation,
-                                             search_result_point, visible_wallet)
+        from .world.auction_purchase import (UnverifiedListingTitle, auction_search_point, auction_search_scroll_point,
+                                             cheapest_listing_quote, listing_title_bounds, purchase_confirmation,
+                                             purchase_confirmation_bounds, search_result_point)
 
         profile = self._active_profile_id
         initial = self._selected_result()
@@ -4743,7 +5161,7 @@ class Hub:
         if process is None or character is None or flow is None:
             raise ValueError("the equipment auction requires a live character window")
 
-        def verify():
+        def verify(*, allow_submitted: bool = False):
             live = self._selected_result()
             market = live.get("market") or {}
             inventory = live.get("inventory") or {}
@@ -4753,8 +5171,8 @@ class Hub:
                     or (live.get("flow") or {}).get("client_port") != flow or (live.get("fight") or {}).get("active")
                     or not market.get("house_open") or market.get("mode") != "buy"
                     or inventory.get("observed") is not True
-                    or ingredient_stock(inventory).get(gid, 0) != purchase.get("stock_before", 0)
-                    or purchase.get("submitted")):
+                    or (not allow_submitted and (purchase.get("submitted")
+                        or ingredient_stock(inventory).get(gid, 0) != purchase.get("stock_before", 0)))):
                 raise ValueError("the character, auction or item requirement changed during purchase")
             return inventory
 
@@ -4767,49 +5185,163 @@ class Hub:
             verify()
             await self.click_point(point[0] / frame.scale, point[1] / frame.scale, f"auction purchase: {name}")
 
+        async def quote_for(frame, lines, previous_offset=None):
+            kwargs = {"missing": purchase.get("missing", 1), "resource": "missing" in purchase}
+            try:
+                return cheapest_listing_quote(lines, name, **kwargs)
+            except UnverifiedListingTitle:
+                height, width = frame.image.shape[:2]
+                left, top, right, bottom = listing_title_bounds(lines, width, height)
+                title_lines = await asyncio.to_thread(
+                    self.agent.perceiver.ocr.recognize, frame.image[top:bottom, left:right].copy(),
+                )
+                verify()
+                listing = (self._selected_result().get("market") or {}).get("selected_listing") or {}
+                confirmed = (listing.get("gid") == gid and type(listing.get("offset")) is int
+                             and (previous_offset is None or listing["offset"] > previous_offset))
+                return cheapest_listing_quote(lines, name, title_lines=title_lines, confirmed_item=confirmed, **kwargs)
+
         verify()
         frame, lines = await read()
-        await click(frame, auction_search_point(lines))
-        for action in ({"kind": "key", "key": "a", "modifiers": ["cmd"], "reason": "select auction search"},
-                       {"kind": "type", "text": name, "reason": "search exact quest equipment"}):
-            verify()
-            if not await self._execute_profile_action(action):
-                raise ValueError("auction search input was unavailable")
-        await asyncio.sleep(.6)
-        frame, lines = await read()
-        await click(frame, search_result_point(lines, name))
-        await asyncio.sleep(.5)
-        frame, lines = await read()
-        buy_point, lot = cheapest_listing(lines, name, purchase.get("missing", 1), resource="missing" in purchase)
-        await click(frame, buy_point)
-        await asyncio.sleep(.4)
+        selected_quote = None
+        if purchase.pop("listing_gid", None) == gid:
+            try:
+                selected_quote = await quote_for(frame, lines)
+            except ValueError:
+                pass
+        if selected_quote is None:
+            await click(frame, auction_search_point(lines))
+            for action in ({"kind": "key", "key": "a", "modifiers": ["cmd"], "reason": "select auction search"},
+                           {"kind": "type", "text": name, "reason": "search exact quest equipment"}):
+                verify()
+                if not await self._execute_profile_action(action):
+                    raise ValueError("auction search input was unavailable")
+            await asyncio.sleep(.6)
+            frame, lines = await read()
+            for scrolls in range(13):
+                try:
+                    row_point = search_result_point(lines, name, level=self._game_data.item_info(gid).get("level"))
+                    break
+                except ValueError:
+                    if scrolls == 12:
+                        raise
+                sx, sy = auction_search_scroll_point(lines)
+                verify()
+                if not await self._execute_profile_action({"kind": "scroll", "x": sx / frame.scale, "y": sy / frame.scale,
+                                                           "dy": 3, "reason": "scan additional auction search results"}):
+                    raise ValueError("could not scroll the verified auction result list")
+                await asyncio.sleep(.2)
+                frame, lines = await read()
+            market = self._selected_result().get("market") or {}
+            previous_offset = (market.get("selected_listing") or {}).get("offset", market.get("session_offset", -1))
+            await click(frame, row_point)
+            await asyncio.sleep(.5)
+            frame, lines = await read()
+            selected_quote = await quote_for(frame, lines, previous_offset)
+        buy_point, lot, quote = selected_quote
+        inventory = verify()
+        # A listing can complete directly, so the first Buy click is the
+        # point at which the spending ceiling and pending receipt must exist.
+        self._reserve_quest_purchase(run, quote, inventory.get("kamas"))
+        target_quantity = purchase.get("stock_before", 0) + lot
+        purchase["submitted"] = {"gid": gid, "price": quote, "character_id": character, "quantity": lot,
+                                 "cash_before": inventory["kamas"], "client_port": flow}
+        pending = self._profile_native_pending.get(profile or "") or self._native_pending.get(run.account_id)
+        if pending is not None and pending.expected.get("purchase_item_id") == gid:
+            pending.expected["purchase_target_quantity"] = target_quantity
+        self._agent_goal_store.save(run)
+        await self.click_point(buy_point[0] / frame.scale, buy_point[1] / frame.scale,
+                               f"select the verified {name} lot for {quote} kamas")
+
+        def received() -> bool:
+            return ingredient_stock(verify(allow_submitted=True)).get(gid, 0) >= target_quantity
+
+        for _ in range(5):
+            await asyncio.sleep(.15)
+            if received():
+                run.say("system", f"Bought {lot} × {name} for {quote:,} kamas without a second confirmation.", kind="status")
+                return
+
         from PIL import Image
         frame = await asyncio.to_thread(controller.capture_for_pid, process.pid)
         confirmation = Image.fromarray(frame.image)
         confirmation.thumbnail((1280, 900))
         lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, np.asarray(confirmation))
-        price, point = purchase_confirmation(lines, name, lot)
-        displayed_cash = visible_wallet(lines, confirmation.width, confirmation.height)
-        inventory = verify()
-        cash = inventory.get("kamas")
-        self._reserve_quest_purchase(run, price, min(cash, displayed_cash) if type(cash) is int else None)
-        # Reserve the quote before dispatch. A crash or lost acknowledgement
-        # must not cause another purchase or make the spent budget disappear.
-        purchase["submitted"] = {"gid": gid, "price": price, "character_id": character, "quantity": lot}
-        pending = self._profile_native_pending.get(profile or "") or self._native_pending.get(run.account_id)
-        if pending is not None and pending.expected.get("purchase_item_id") == gid:
-            pending.expected["purchase_target_quantity"] = purchase.get("stock_before", 0) + lot
-        self._agent_goal_store.save(run)
+        if received():
+            return
+        try:
+            price, point = purchase_confirmation(lines, name, lot)
+        except ValueError:
+            try:
+                bounds = purchase_confirmation_bounds(lines, confirmation.width, confirmation.height)
+            except ValueError:
+                # The modal can be visible before the full-window pass sees
+                # its buttons. OCR the central portion without guessing a click.
+                bounds = (round(confirmation.width * .34), round(confirmation.height * .39),
+                          round(confirmation.width * .66), round(confirmation.height * .60))
+            modal = confirmation.crop(bounds)
+            # Tiny counts can be misread at a single scale. Both passes
+            # still require the exact item, quantity and formatted price.
+            for scale in (2, 4):
+                enlarged = modal.resize((modal.width * scale, modal.height * scale), Image.Resampling.BICUBIC)
+                modal_lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, np.asarray(enlarged))
+                if received():
+                    return
+                try:
+                    price, modal_point = purchase_confirmation(modal_lines, name, lot)
+                except ValueError:
+                    if scale == 4:
+                        raise
+                else:
+                    point = (bounds[0] + modal_point[0] / scale, bounds[1] + modal_point[1] / scale)
+                    break
+        if price != quote:
+            raise ValueError(f"the confirmation price for {name} changed after the listing quote")
         window_height, window_width = frame.image.shape[:2]
         await self.click_point(point[0] * window_width / confirmation.width / frame.scale,
                                point[1] * window_height / confirmation.height / frame.scale,
                                f"confirm {name} for {price} kamas")
         run.say("system", f"Submitted {lot} × {name} for {price:,} kamas. Waiting for the live bag update.", kind="status")
 
+    def _quest_purchase_delivery_area(self, scope: dict, result: dict) -> str | None:
+        def map_area(map_id: int) -> str | None:
+            position = self._map_assets.position(map_id)
+            return self._game_data.subarea_info(position["sub_area_id"]).get("area_name") if position else None
+
+        marker, npc_id = scope.get("map_id"), scope.get("npc_id")
+        if type(marker) is int and marker > 0 and (area := map_area(marker)):
+            return area
+        if type(npc_id) is int and npc_id > 0:
+            maps = {row["map_id"] for row in self._map_observation_store.npc_locations(npc_id)}
+            live_map = result.get("map_id")
+            dialogue = result.get("dialog") or {}
+            if type(live_map) is int and dialogue.get("npc_id") == npc_id:
+                maps.add(live_map)
+            areas = {area for map_id in maps if (area := map_area(map_id))}
+            if areas:
+                return next(iter(areas)) if len(areas) == 1 else None
+        return (result.get("map_position") or {}).get("area_name")
+
+    def _rune_auction_board(self, result: dict) -> tuple[int, None, int] | None:
+        # Hint records identify the actual specialty market. An equipment or
+        # resources board can share the selling skill but reject rune types.
+        texts = self._game_data._texts()
+        board_type = next((gid for gid, entry in self._game_data._table("interactives").items()
+                           if norm(texts.get(entry.get("nameId"), "")) == "hotel de vente des runes"), None)
+        if board_type is None or result.get("map_id") is None:
+            return None
+        maps = {row["realMapId"] or row["mapId"] for row in self._game_data._table("hints").values()
+                if norm(texts.get(row.get("nameId"), "")) == "hotel de vente des runes"}
+        candidates = []
+        for map_id in maps:
+            route = self.world_route_payload(map_id, result)
+            if route.get("found") and (route.get("execution") or {}).get("ready"):
+                candidates.append((route.get("hops") or 0, map_id))
+        return (min(candidates)[1], None, board_type) if candidates else None
+
     async def _advance_quest_resource_purchase(self, run: AgentGoalRun, result: dict, requirements: list[dict],
                                                 scope: dict) -> bool:
-        from .world.auction_runner import ASTRUB_RESOURCE_AUCTION_MAP
-        from .world.auction_purchase import center, named_lines
+        from .world.auction_purchase import center, named_lines, quest_auction_board
 
         market = result.get("market") or {}
         purchase = run.job_spec.get("quest_resource_purchase")
@@ -4824,10 +5356,25 @@ class Hub:
             run.job_spec.pop("quest_resource_purchase", None)
             purchase = None
         if purchase and purchase.get("submitted"):
-            if ingredient_stock(inventory).get(purchase["submitted"]["gid"], 0) < purchase["stock_before"] + purchase["submitted"].get("quantity", 1):
-                raise ValueError("the previous quest-resource purchase is still unconfirmed")
+            submitted = purchase["submitted"]
+            stock_now = ingredient_stock(inventory).get(submitted["gid"], 0)
+            if stock_now < purchase["stock_before"] + submitted.get("quantity", 1):
+                budget = run.job_spec.get("quest_purchase_budget") or {}
+                cash_before = submitted.get("cash_before")
+                if type(budget.get("capital")) is int and type(budget.get("committed")) is int:
+                    tracked_cash = budget["capital"] - budget["committed"] + submitted["price"]
+                    cash_before = min(cash_before, tracked_cash) if type(cash_before) is int else tracked_cash
+                if (market.get("house_open") or cash_before is None or inventory.get("kamas") != cash_before
+                        or stock_now != purchase["stock_before"]
+                        or submitted.get("character_id") != (result.get("character") or {}).get("entity_id")
+                        or submitted.get("client_port") == (result.get("flow") or {}).get("client_port")):
+                    raise ValueError("the previous quest-resource purchase is still unconfirmed")
+                budget["committed"] = max(0, budget.get("committed", 0) - submitted["price"])
+                run.say("system", "The reconnected bag and wallet show the interrupted purchase never completed.", kind="status")
             purchase.pop("submitted")
-            if market.get("house_open") and requirements:
+            if market.get("house_open") and requirements and requirements[0]["item_id"] == submitted["gid"]:
+                purchase["listing_gid"] = submitted["gid"]
+            elif market.get("house_open") and requirements:
                 # The listing pane covers the search field. Esc dismisses
                 # that pane while preserving the market's buy mode.
                 await self._close_unexpected_market()
@@ -4847,44 +5394,73 @@ class Hub:
         else:
             item = requirements[0]
             gid = item["item_id"]
-            name = self._game_data.item_info(gid).get("name")
-            if not name:
+            info = self._game_data.item_info(gid)
+            name = info.get("name")
+            if info.get("type_id") == 78:
+                # Keep the verified destination for this purchase stable while
+                # we route toward it, even if another city gets closer.
+                board_ref = (purchase or {}).get("rune_board")
+                if board_ref is None:
+                    board_ref = await asyncio.to_thread(self._rune_auction_board, result)
+                    if self._agent_goals.get(run.account_id) is not run or run.state != "running":
+                        return True
+            else:
+                board_ref = quest_auction_board(info, self._quest_purchase_delivery_area(scope, result))
+            if not name or board_ref is None:
                 return False
-            purchase = run.job_spec.setdefault("quest_resource_purchase", {"map_id": ASTRUB_RESOURCE_AUCTION_MAP})
-            purchase["scope"] = scope
-            if result.get("map_id") != ASTRUB_RESOURCE_AUCTION_MAP:
-                args = {"map_id": ASTRUB_RESOURCE_AUCTION_MAP}
-                if not self.execute_agent_intent("navigate_to_map", args, f"find the quest ingredients at the resource auction").get("sent"):
-                    return False
-                self._remember_goal_route(run, result, args)
-                run.record({"action": "navigate_to_map", "args": args}, f"Going to price the missing quest ingredients.")
+            map_id, element_id, interactive_type = board_ref
+            purchase = run.job_spec.setdefault("quest_resource_purchase", {})
+            purchase.update(scope=scope, map_id=map_id)
+            if info.get("type_id") == 78:
+                purchase["rune_board"] = board_ref
+            if result.get("map_id") != map_id:
+                if market.get("house_open"):
+                    self._queue_native_ui_action("recovery_close_market", self._close_unexpected_market(include_listing=True),
+                                                 "waiting to close the previous auction", {"market": "closed"})
+                else:
+                    args = {"map_id": map_id}
+                    reason = f"price {name} at the auction for its item category"
+                    if not self.execute_agent_intent("navigate_to_map", args, reason).get("sent"):
+                        return False
+                    self._remember_goal_route(run, result, args)
+                    run.record({"action": "navigate_to_map", "args": args}, f"Going to price {name}.")
             elif not market.get("house_open"):
-                board = next((node for node in result.get("interactives") or () if node.get("id") == 515220
-                              and node.get("available") is True and node.get("cell") is not None
-                              and 355 in (node.get("skills") or ())), None)
-                if board is None:
-                    raise ValueError("the verified resource auction board is unavailable")
-                self._queue_native_ui_action("auction_open_buy", self.use_interactive(515220, board["cell"]),
-                    "waiting for the resource auction to open", {"market": "open"})
+                boards = [node for node in result.get("interactives") or ()
+                          if (element_id is None or node.get("id") == element_id)
+                          and node.get("type_id") == interactive_type
+                          and node.get("available") is True and node.get("cell") is not None
+                          and 355 in (node.get("skills") or ())]
+                if len(boards) != 1:
+                    raise ValueError(f"the auction board for {name} is unavailable")
+                board = boards[0]
+                self._queue_native_ui_action("auction_open_buy", self.use_interactive(board["id"], board["cell"]),
+                    f"waiting for the auction for {name} to open", {"market": "open"})
             elif market.get("mode") != "buy":
                 async def select_buy() -> None:
                     frame = await self.agent._capture_frame()
                     lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, frame.image)
                     matches = named_lines(lines, "Achat")
-                    if len(matches) != 1 or run.state != "waiting_confirmation" or self._selected_result().get("map_id") != ASTRUB_RESOURCE_AUCTION_MAP:
-                        raise ValueError("could not verify the resource auction Achat tab")
+                    if len(matches) != 1 or run.state != "waiting_confirmation" or self._selected_result().get("map_id") != map_id:
+                        raise ValueError("could not verify the auction Achat tab")
                     x, y = center(matches[0])
                     await self.click_point(x / frame.scale, y / frame.scale, "select auction Achat")
                 self._queue_native_ui_action("auction_open_buy", select_buy(),
                     "waiting for the resource auction buy tab", {"market": "buy"})
             else:
-                purchase["stock_before"] = item["have"]
+                level_cap = market.get("max_item_level")
+                if type(level_cap) is int and (info.get("level") or 0) > level_cap:
+                    raise ValueError(f"this auction cannot list {name} above level {level_cap}")
+                allowed_types = market.get("allowed_types")
+                if allowed_types and info.get("type_id") not in allowed_types:
+                    raise ValueError(f"this auction does not trade the item type of {name}")
+                stock_before = ingredient_stock(inventory).get(gid, 0)
+                purchase["stock_before"] = stock_before
                 purchase["missing"] = item["missing"]
                 self._queue_native_ui_action("auction_buy_item", self._buy_auction_access_item(run, purchase, gid, name),
                     f"waiting for the auction purchase of {name}",
-                    {"purchase_item_id": gid, "purchase_target_quantity": item["have"] + 1})
+                    {"purchase_item_id": gid, "purchase_target_quantity": stock_before + 1})
                 run.record({"action": "auction_buy_item", "args": {"item_id": gid}},
-                           f"Buying missing quest ingredients · {name} ({item['have']}/{item['quantity']}).")
+                           f"Buying missing quest supplies · {name} ({stock_before}/{stock_before + item['missing']}).")
         run.set_state("waiting_confirmation")
         return True
 
@@ -5033,8 +5609,10 @@ class Hub:
             "map_count": len(scope.get("map_ids") or ()),
         }
         current_map_id = result.get("map_id")
+        region_maps = {int(value) for value in scope.get("map_ids") or ()}
+        entering_region = current_map_id not in region_maps
         now = int(time.time())
-        detour = self._mixed_resource_detour(job_spec, result, set(scope.get("map_ids") or ()), now)
+        detour = self._mixed_resource_detour(job_spec, result, region_maps, now)
         if detour is not None:
             return detour, "checking a confirmed map for a selected gathering material"
         memory = job_spec.get("map_memory") or {}
@@ -5140,6 +5718,10 @@ class Hub:
             observed = memory.get(str(int(map_id))) or {}
             # Interiors enter the loop only with recorded farming evidence.
             return position.get("world_map") != -1 or map_id in mixed_route_maps or job_spec.get("source") == "quest delivery" or (
+                job_spec.get("source") == "quest kill objectives" and job_spec.get("habitat_verified")
+                and (int(observed_resources.get(int(map_id), 0)) > 0
+                     or (job_spec.get("observed_non_dungeon_hunt") and map_id in job_spec.get("habitat_map_ids", ())))
+            ) or (
                 (job_spec.get("target_kind") == "resource" or job_spec.get("mixed_mode"))
                 and (int(observed.get("ready_count") or 0) > 0
                      or int(observed_resources.get(int(map_id), 0)) > 0)
@@ -5187,6 +5769,7 @@ class Hub:
                 if route.get("found") and (route.get("execution") or {}).get("ready") and route_allowed(route):
                     job_spec["regional_target_map"] = guide_map
                     return guide_map, "checking the guide's collection waypoint"
+        committed_walk = None
         if pending_target is not None:
             with contextlib.suppress(TypeError, ValueError):
                 pending_target = int(pending_target)
@@ -5200,12 +5783,18 @@ class Hub:
                 else:
                     route = self.world_route_payload(pending_target, result)
                     execution = route.get("execution") or {}
-                    if route.get("found") and execution.get("ready") and route_allowed(route):
-                        return pending_target, "continuing committed regional route"
-                    # The world graph changed or this target became
-                    # unavailable; only then permit a fresh ranking.
+                    if route.get("found") and route_allowed(route):
+                        arrival = self._client_travel_destination(route, result) if entering_region else None
+                        if arrival and arrival[0] in region_maps:
+                            return pending_target, "continuing committed regional travel"
+                        if execution.get("ready"):
+                            if not entering_region:
+                                return pending_target, "continuing committed regional route"
+                            committed_walk = pending_target
+                    # Across regions, compare possible client arrivals before
+                    # continuing this walking route.
                     job_spec.pop("regional_target_map", None)
-        ranked = rank_farming_maps({int(value) for value in scope.get("map_ids") or ()}, current_map_id, job_spec)
+        ranked = rank_farming_maps(region_maps, current_map_id, job_spec)
         ranked = [map_id for map_id in ranked if str(map_id) not in blocked_targets and roaming_destination(map_id)]
         exploring = (job_spec.get("explore_region") is True
                      and job_spec.get("target_kind") == "monster"
@@ -5271,11 +5860,13 @@ class Hub:
         if start >= len(ranked):
             start = 0
         end = min(start + 96, len(ranked))
-        options: list[tuple[tuple[int, int, int, int], int]] = []
+        options: list[tuple[tuple[int, ...], int]] = []
         for map_id in ranked[start:end]:
             route = self.world_route_payload(int(map_id), result)
             execution = route.get("execution") or {}
-            if route.get("found") and execution.get("ready") and route_allowed(route):
+            arrival = self._client_travel_destination(route, result) if entering_region else None
+            region_travel = bool(arrival and arrival[0] in region_maps)
+            if route.get("found") and (execution.get("ready") or region_travel) and route_allowed(route):
                 entry = memory.get(str(int(map_id))) or {}
                 # A map whose currently visible packs were all fought is not
                 # a ready farming destination just because those actors have
@@ -5295,9 +5886,10 @@ class Hub:
                         else 2 if inferred and not seen else 3 if not seen else 4)
                 region_tier = 0 if not matching_maps or int(map_id) in matching_maps or ready or historic or inferred else 1
                 if map_id in outdoor_unvisited:
-                    options.append(((-1, int(route.get("hops") or 0), -historic, map_id), int(map_id)))
+                    priority = (-1, int(route.get("hops") or 0), -historic, map_id)
                 else:
-                    options.append(((region_tier, tier, -ready, int(route.get("hops") or 0), -historic, int(map_id != suggestion), seen), int(map_id)))
+                    priority = (region_tier, tier, -ready, int(route.get("hops") or 0), -historic, int(map_id != suggestion), seen)
+                options.append(((not region_travel, map_id != committed_walk, *priority), int(map_id)))
         if options:
             target = min(options)[1]
             job_spec.pop("regional_search_cursor", None)
@@ -5435,11 +6027,18 @@ class Hub:
         quest_drop = (job_spec.get("source") == "quest delivery"
                       and type(job_spec.get("item_id")) is int)
         own_level = (result.get("character") or {}).get("level")
+        preferred_level = job_spec.get("preferred_total_level")
+        priority_ids = set()
         if job_spec.get("target_kind") == "monster":
             minimum = max(1, int(job_spec.setdefault("min_pack_size", 3)))
             maximum = job_spec.get("max_pack_size")
+            priority_names = {norm(name) for name in job_spec.get("priority_monsters") or ()}
+            if priority_names:
+                priority_ids = {group["entity_id"] for group in result.get("groups") or ()
+                                if any(norm(member.get("name") or "") in priority_names
+                                       for member in group.get("members") or ())}
             novel = [entry for entry in novel if isinstance(entry.get("members"), int)
-                     and int(entry["members"]) >= minimum
+                     and (entry["members"] >= minimum or entry["entity_id"] in priority_ids)
                      and (maximum is None or int(entry["members"]) <= int(maximum))]
             if not novel:
                 size = f"{minimum}–{maximum}" if maximum is not None else f"at least {minimum}"
@@ -5491,7 +6090,10 @@ class Hub:
                          and (not isinstance(minimum_level, int) or entry["total_level"] >= minimum_level)]
                 if not novel:
                     return None, f"no eligible pack is within total level {minimum_level if minimum_level is not None else 1}–{limit}; moving on"
-            if quest_drop:
+            priority = [entry for entry in novel if entry["entity_id"] in priority_ids]
+            if priority:
+                novel = priority
+            elif quest_drop:
                 matchups = job_spec.get("drop_matchups") or {}
                 novel = [entry for entry in novel if matchups.get(entry.get("signature")) != "defeat"]
                 if not novel:
@@ -5514,7 +6116,7 @@ class Hub:
                         return None, "visible drop packs are above the preferred range with no confirmed win; scouting for another matchup"
                 smallest = min(int(entry["members"]) for entry in novel)
                 novel = [entry for entry in novel if entry["members"] == smallest]
-            elif job_spec.get("pack_size_preference") != "none":
+            elif preferred_level is None and job_spec.get("pack_size_preference") != "none":
                 largest = max(int(entry["members"]) for entry in novel)
                 novel = [entry for entry in novel if int(entry["members"]) == largest]
         pending = job_spec.get("pending_hunt") or {}
@@ -5535,7 +6137,9 @@ class Hub:
         # Prefer worthwhile packs close to the character's level without
         # exceeding the earlier hard safety gate.  A one-mob level-2 pack is
         # no longer always selected before a safe level-4/5 group.
-        if not quest_drop and job_spec.get("pack_size_preference") != "none" and isinstance(own_level, (int, float)) and own_level > 0:
+        if (preferred_level is None and not quest_drop and not any(entry["entity_id"] in priority_ids for entry in novel)
+                and job_spec.get("pack_size_preference") != "none"
+                and isinstance(own_level, (int, float)) and own_level > 0):
             low, high = max(1, float(own_level) * 0.55), float(own_level) * 1.35
             worthwhile = [entry for entry in novel if entry.get("total_level") is not None
                            and low <= float(entry["total_level"]) <= high]
@@ -5543,12 +6147,13 @@ class Hub:
                 novel = worthwhile
         player_cell = (result.get("character") or {}).get("cell")
         ordered = sorted(novel, key=lambda entry: (
-            abs(int(entry.get("total_level") or 0) - int(own_level or 0)) if quest_drop else 0,
+            abs(int(entry.get("total_level") or 0) - int(preferred_level if preferred_level is not None else own_level or 0))
+            if preferred_level is not None or quest_drop else 0,
             Grid().distance(int(player_cell), int(entry["cell"])) if player_cell is not None else 0,
             abs(int(entry.get("total_level") or 0) - int(own_level or 0)),
             int(entry["entity_id"]),
         ))
-        if quest_drop:
+        if quest_drop or preferred_level is not None:
             return ordered[0], None
         # Select from the three closest sensible packs. This adds genuine
         # variation while preserving the safety/route preference above.
@@ -5568,14 +6173,23 @@ class Hub:
         if signature and signature not in hunt.setdefault("fought_signatures", []):
             hunt["fought_signatures"].append(signature)
 
-    def _commit_pending_hunt(self, run: AgentGoalRun) -> None:
+    def _commit_pending_hunt(self, run: AgentGoalRun, result: dict | None = None) -> None:
         """Count a selected pack only after a live fight actually starts."""
         subgoal = run.job_spec.get("quest_subgoal")
         job = subgoal if isinstance(subgoal, dict) and subgoal.get("pending_hunt") else run.job_spec
         pending = job.pop("pending_hunt", None)
         if not isinstance(pending, dict) or pending.get("entity_id") is None or pending.get("map_id") is None:
             return
-        self._remember_hunt_selection(job, {"map_id": pending["map_id"]}, pending)
+        newer_map = next((event["map_id"] for event in reversed((result or {}).get("map_events") or ())
+                          if event.get("kind") == "map_snapshot" and type(event.get("map_id")) is int
+                          and event.get("offset", -1) > pending.get("source_map_offset", float("inf"))), None)
+        if newer_map is not None and newer_map != pending["map_id"]:
+            # A late map hop can race the click. The resulting fight still
+            # counts, but cannot prove that we fought the old map's pack.
+            pending.update(map_id=newer_map, entity_id=None, signature=None,
+                           members=None, total_level=None, map_position=None)
+        else:
+            self._remember_hunt_selection(job, {"map_id": pending["map_id"]}, pending)
         if job.get("source") == "quest delivery" and pending.get("signature"):
             job["active_drop_matchup"] = {"signature": pending["signature"], "flow": pending.get("flow"),
                                           "previous_result_offset": pending.get("previous_result_offset", -1),
@@ -5623,9 +6237,20 @@ class Hub:
                      if events[i].get("kind") == "context_creation" and events[i].get("context") == 1), default=None)
         fight_events = events[start if start is not None else earlier_result + 1:end]
         monsters = observed_monsters(fight_events, int(character_id))
-        saved_context = {**context, "result_observed_at": time.time(), "roster_complete": start is not None and any(
-            event.get("kind") == "fighter_show" and event.get("actor_id") == character_id
-            and event.get("team") is not None for event in fight_events)}
+        initial_roster = [monster for monster in monsters if not monster["observed_after_first_turn"]]
+        shows_player = observed_fighter_team(fight_events, int(character_id)) is not None
+        roster_complete = start is not None and shows_player and bool(initial_roster)
+        saved_context = {**context, "result_observed_at": time.time(), "roster_complete": roster_complete}
+        if roster_complete:
+            saved_context["members"] = len(initial_roster)
+            if all(type(monster.get("level")) is int for monster in initial_roster):
+                saved_context["total_level"] = sum(monster["level"] for monster in initial_roster)
+            else:
+                saved_context["total_level"] = None
+            if context.get("members") != saved_context["members"] or (
+                    saved_context["total_level"] is not None and context.get("total_level") != saved_context["total_level"]):
+                self.bus.log("warn", "farming", f"selected pack: {context.get('members')} monsters, level {context.get('total_level')}; "
+                             f"confirmed fight: {saved_context['members']} monsters, level {saved_context['total_level']}")
         fight_id = str(context["fight_id"])
         item_ids = {int(item["item_id"]) for group in reward.get("groups") or () for item in group.get("items") or () if item.get("item_id") is not None}
         provider = getattr(self, "_game_data", None)
@@ -5649,21 +6274,23 @@ class Hub:
                     elapsed = max(0.0, time.time() - float(started_at))
                     run.job_spec["stats"]["direct_kamas_per_hour"] = round(summary["kamas"] * 3600 / elapsed, 2) if elapsed else None
                 if added:
-                    if reward.get("outcome") == 2 and type(context.get("members")) is int:
+                    if reward.get("outcome") == 2 and type(saved_context.get("members")) is int:
                         stats = run.job_spec.setdefault("stats", {})
-                        stats["mobs_killed"] = stats.get("mobs_killed", 0) + context["members"]
+                        stats["mobs_killed"] = stats.get("mobs_killed", 0) + saved_context["members"]
                     from .world.progression import adjust_farm_level_after_defeat
-                    new_limit = None if stopped_on_defeat else adjust_farm_level_after_defeat(run.job_spec, reward)
+                    adapt_after_defeat = not stopped_on_defeat and run.job_spec.get("lower_level_on_defeat", True)
+                    new_limit = (adjust_farm_level_after_defeat(run.job_spec, reward,
+                                                                 defeated_total_level=saved_context.get("total_level"))
+                                 if adapt_after_defeat else None)
                     if new_limit is not None:
                         run.say("system", f"Fight lost; lowering the maximum combined monster level to {new_limit}.", kind="status")
-                    elif (not stopped_on_defeat and reward.get("outcome") == 0 and isinstance(run.job_spec.get("user_max_total_level"), int)
+                    elif (adapt_after_defeat and reward.get("outcome") == 0 and isinstance(run.job_spec.get("user_max_total_level"), int)
                           and run.job_spec["user_max_total_level"] <= int(run.job_spec.get("user_min_total_level", 1))):
                         run.set_state("paused", error="Fight lost at the minimum requested group level; cannot lower the maximum without changing the minimum.")
-                    shows_player = any(e.get("kind") == "fighter_show" and e.get("actor_id") == character_id for e in fight_events)
                     damage = sum(max(0, int(e.get("hp_loss") or 0)) for e in fight_events
                                  if e.get("kind") == "hp_loss" and e.get("target_id") == character_id)
-                    evidence = {**context, "monster_names": sorted(m["name"] for m in monsters if m.get("name") and not m.get("observed_after_first_turn")),
-                                "observed_damage": damage, "damage_events_complete": bool(saved_context["roster_complete"] and shows_player)}
+                    evidence = {**saved_context, "monster_names": sorted(m["name"] for m in initial_roster if m.get("name")),
+                                "observed_damage": damage, "damage_events_complete": roster_complete}
                     if record_progression_fight(run.job_spec, evidence, reward, payload.get("character") or {}):
                         self._schedule_progression_review(int(account_id), run)
                 current = run.job_spec.get("active_farm_fight")
@@ -6029,11 +6656,11 @@ class Hub:
     def _retry_finished_quest_dialogue(self, run: AgentGoalRun, state: WorldState, quests: list | tuple,
                                       blocker: str | None, result: dict | None = None) -> bool:
         attempt = run.job_spec.get("open_quest_dialogue")
-        if not attempt or blocker == "dialogue":
+        if not attempt or blocker in {"dialogue", "fight"}:
             return False
-        run.job_spec.pop("open_quest_dialogue", None)
         turns = [turn for turn in attempt["turns"] if turn.get("confirmed")]
         if not turns:
+            run.job_spec.pop("open_quest_dialogue", None)
             return False
         progress = attempt["progress"]
         quest = next((q for q in quests if q.get("quest_id") == progress["quest_id"]), None)
@@ -6043,10 +6670,24 @@ class Hub:
                          and self._quest_wait_signature(result) == progress["journal_signature"])
         else:
             unchanged = quest is not None and self._quest_dialogue_progress(quest) == progress
-        branch = next((turn for turn in reversed(turns)
-                       if turn["message_id"] is not None and turn["alternatives"]), None)
-        same_scene = (blocker is None and state.map_id == attempt["map_id"]
+        last_turn = turns[-1]
+        branch = (last_turn if last_turn["message_id"] is not None and last_turn["alternatives"]
+                  and last_turn.get("next_message_id") is None else None)
+        receipt = (branch or {}).get("terminal_receipt") or {}
+        flow = ((result or {}).get("flow") or {}).get("client_port")
+        previous_flow = receipt.get("client_port")
+        same_connection = previous_flow is None or flow is None or previous_flow == flow
+        same_scene = (same_connection and blocker is None and state.map_id == attempt["map_id"]
                       and ingredient_stock(state.inventory) == {int(k): v for k, v in attempt["stock"].items()})
+        settle = receipt.get("at", 0) + 1.5 - time.time()
+        if ((unchanged and same_scene or state.map_id is None)
+                and settle > 0 and self.loop is not None):
+            # Closing the conversation may arrive one poll before the fight
+            # or quest result. Don't reopen it while that outcome is pending.
+            run.set_state("waiting_confirmation")
+            self._schedule_farming_recheck(run.account_id, delay_s=settle)
+            return True
+        run.job_spec.pop("open_quest_dialogue", None)
         outcome = ("no_quest_progress" if unchanged and same_scene else
                    "quest_progress_changed" if not unchanged else "scene_or_inventory_changed")
         history = run.job_spec.setdefault("quest_dialogue_history", [])
@@ -6060,8 +6701,19 @@ class Hub:
         failures = [item["branch"] for item in history if item.get("branch")
                     and item["outcome"] == "no_quest_progress" and item["progress"] == progress
                     and item["map_id"] == state.map_id and item["npc_id"] == attempt["npc_id"]]
-        used = {item["reply_id"] for item in failures if item["message_id"] == branch["message_id"]}
-        if len(failures) >= 3 or not (set(branch["alternatives"]) - used):
+        live_ids = {branch["reply_id"], *branch["alternatives"]}
+        if attempt.get("path_scoped"):
+            from .world.dialogue_branches import stage_evidence
+
+            _, failed = stage_evidence(
+                [item for item in history if item.get("path_scoped") and item["progress"] == progress
+                 and item["map_id"] == state.map_id and item["npc_id"] == attempt["npc_id"]],
+                turns[:-1], branch["message_id"], live_ids,
+            )
+            used = set(failed)
+        else:
+            used = {item["reply_id"] for item in failures if item["message_id"] == branch["message_id"]}
+        if not (live_ids - used):
             run.set_state("paused", error="dialogue alternatives did not advance the quest")
             return True
         actors = [actor for actor in state.actors.values()
@@ -6077,6 +6729,91 @@ class Hub:
         run.record({"action": "talk_to_npc", "args": args, "reason": reason},
                    f"Reopening {actors[0].name} to review the remaining replies.")
         run.set_state("waiting_confirmation")
+        return True
+
+    def _dialogue_branch_progress_matches(self, attempt: dict, result: dict) -> bool:
+        progress = attempt["progress"]
+        if attempt.get("starter"):
+            return self._quest_wait_signature(result) == progress.get("journal_signature")
+        return any(quest.get("quest_id") == progress["quest_id"]
+                   and self._quest_dialogue_progress(quest) == progress
+                   for quest in (result.get("quests") or {}).get("active") or ())
+
+    @staticmethod
+    def _remember_dialogue_defeat(run: AgentGoalRun, attempt: dict, loss: dict) -> None:
+        turns = [turn for turn in attempt["turns"] if turn.get("confirmed")]
+        history = run.job_spec.setdefault("quest_dialogue_history", [])
+        if attempt in history:
+            history.remove(attempt)
+        history.append({**attempt, "turns": turns, "branch": turns[-1], "outcome": "dialogue_defeat",
+                        "result_offset": loss["result_offset"]})
+        del history[:-24]
+        run.job_spec["dialogue_branch_retry"] = {
+            key: attempt[key] for key in ("progress", "starter", "map_id", "npc_id")}
+        run.job_spec.pop("planned_goal_route", None)
+        run.say("system", f"“{turns[-1]['text']}” led to a defeat. Returning to try another reply at that question.",
+                kind="status")
+
+    def _reconcile_dialogue_defeat(self, run: AgentGoalRun, proof: dict, result: dict) -> bool:
+        """Recover the last branch when close and combat were observed in separate passes."""
+        if (run.state != "paused" or proof.get("outcome") != "defeat" or proof.get("dialogue_combat_verified")
+                or proof.get("control_failure") or type(proof.get("result_offset")) is not int):
+            return False
+        history = run.job_spec.get("quest_dialogue_history") or []
+        attempt = run.job_spec.get("open_quest_dialogue") or (history[-1] if history else {})
+        turns = attempt.get("turns") or ()
+        last = run.last_action or {}
+        if (not attempt.get("path_scoped") or attempt.get("npc_id") is None or not turns
+                or last.get("action") != "choose_dialogue_reply"
+                or (last.get("args") or {}).get("reply_id") != turns[-1]["reply_id"]
+                or not self._dialogue_branch_progress_matches(attempt, result)):
+            return False
+        leaf = turns[-1]
+        receipt = leaf.get("terminal_receipt") or {}
+        if (not leaf.get("confirmed") or leaf.get("next_message_id") is not None or not leaf.get("alternatives")
+                or any(receipt.get(key) is None or receipt[key] != proof.get(key)
+                       for key in ("character_id", "client_port"))
+                or receipt["character_id"] != (result.get("character") or {}).get("entity_id")
+                or type(receipt.get("fight_last_offset")) is not int
+                or proof["result_offset"] <= receipt["fight_last_offset"]
+                or any(attempt["progress"].get(key) != proof.get(key) for key in ("quest_id", "step_id"))):
+            return False
+        run.job_spec.pop("open_quest_dialogue", None)
+        self._remember_dialogue_defeat(run, attempt, proof)
+        return True
+
+    def _advance_dialogue_branch_retry(self, run: AgentGoalRun, state: WorldState, result: dict,
+                                       blocker: str | None) -> bool:
+        retry = run.job_spec.get("dialogue_branch_retry")
+        if not retry or blocker is not None:
+            return False
+        if not self._dialogue_branch_progress_matches(retry, result):
+            run.job_spec.pop("dialogue_branch_retry", None)
+            return False
+        if state.map_id is None:
+            run.set_state("waiting_confirmation")
+            self._schedule_farming_recheck(run.account_id, delay_s=1)
+            return True
+        if state.map_id != retry["map_id"]:
+            action, args = "navigate_to_map", {"map_id": retry["map_id"]}
+        else:
+            actors = [actor for actor in state.actors.values()
+                      if actor.kind == "npc" and actor.alive and actor.cell is not None
+                      and actor.metadata.get("npc_id") == retry["npc_id"]]
+            if len(actors) != 1:
+                run.set_state("paused", error="could not verify the NPC for the dialogue branch retry")
+                return True
+            action, args = "talk_to_npc", {"entity_id": actors[0].id}
+        reason = "return to the verified NPC and replay up to the failed dialogue branch"
+        if self.execute_agent_intent(action, args, reason).get("sent"):
+            run.record({"action": action, "args": args, "reason": reason}, "Returning to the failed dialogue branch.")
+            if action == "navigate_to_map":
+                self._remember_goal_route(run, result, args)
+            else:
+                run.job_spec.pop("dialogue_branch_retry", None)
+            run.set_state("waiting_confirmation")
+        else:
+            run.set_state("paused", error="could not dispatch the route back to the dialogue")
         return True
 
     @staticmethod
@@ -6191,6 +6928,28 @@ class Hub:
         run.job_spec["starter_dialogue_target"] = {"quest_id": quest_id, "map_id": state.map_id,
             "actor_id": actor.id if actor else None, "npc_id": actor.metadata.get("npc_id") if actor else None}
 
+    def _close_completed_quest_dialogue(self, run: AgentGoalRun, result: dict, *, allow_terminal: bool = False) -> bool:
+        if blocking_context(result) != "dialogue":
+            return False
+        dialogue = result["dialog"]
+        attempt = run.job_spec.get("open_quest_dialogue") or {}
+        quest_id = (attempt.get("progress") or {}).get("quest_id")
+        actor_id = dialogue.get("actor_id")
+        owned = (quest_id is not None and not attempt.get("starter") and actor_id is not None
+                 and attempt.get("map_id") == result.get("map_id") and attempt.get("actor_id") == actor_id
+                 and any(quest.get("quest_id") == quest_id
+                         for quest in (result.get("quests") or {}).get("completed") or ()))
+        stage = (dialogue.get("stages") or [dialogue])[-1]
+        terminal = stage.get("replies_decoded") is True and not stage.get("options")
+        if not owned and not (allow_terminal and terminal):
+            return False
+        reason = "Dofus confirmed the quest dialogue is finished"
+        if self.execute_agent_intent("leave_dialogue", {}, reason).get("sent"):
+            run.record({"action": "leave_dialogue", "args": {}, "reason": reason},
+                       "Closing the finished quest dialogue.")
+            run.set_state("waiting_confirmation")
+        return True
+
     async def _resolve_agent_dialogue_mode(self, account_id: int, run: AgentGoalRun,
                                            state: WorldState, active_quests: tuple | list,
                                            named_starter: int | None) -> bool:
@@ -6207,18 +6966,7 @@ class Hub:
         if starter_id is not None:
             active_quests = []
 
-        attempt = run.job_spec.get("open_quest_dialogue") or {}
-        finished_quest = (attempt.get("progress") or {}).get("quest_id")
-        if (finished_quest is not None and not attempt.get("starter") and attempt.get("map_id") == state.map_id
-                and attempt.get("actor_id") == (agent_dialog or {}).get("actor_id")
-                and any(quest.get("quest_id") == finished_quest
-                        for quest in (self._selected_result().get("quests") or {}).get("completed") or ())):
-            reason = "Dofus confirmed the quest attached to this dialogue is complete"
-            execution = self.execute_agent_intent("leave_dialogue", {}, reason)
-            if execution.get("sent"):
-                run.record({"action": "leave_dialogue", "args": {}, "reason": reason},
-                           "Closing the completed quest dialogue before starting the next objective.")
-                run.set_state("waiting_confirmation")
+        if run.job_spec.get("open_quest_dialogue") and self._close_completed_quest_dialogue(run, self._selected_result()):
             return True
 
         vendor = run.job_spec.get("vendor_acquisition") or {}
@@ -6246,12 +6994,14 @@ class Hub:
             if progress is not None:
                 attempt = run.job_spec.get("open_quest_dialogue")
                 if not attempt or attempt["npc_id"] != npc_id or attempt["actor_id"] != actor_id or attempt["map_id"] != state.map_id:
-                    attempt = {"progress": progress, "starter": starter_id is not None,
+                    attempt = {"progress": progress, "starter": starter_id is not None, "path_scoped": True,
                                "npc": agent_dialog.get("npc"), "npc_id": npc_id,
                                "actor_id": actor_id, "map_id": state.map_id,
-                               "stock": ingredient_stock(state.inventory), "turns": [], "competing_reply_ocr": True}
+                               "stock": ingredient_stock(state.inventory), "turns": [], "competing_reply_ocr": True,
+                               "stage_receipts": True}
                     run.job_spec["open_quest_dialogue"] = attempt
                 attempt["turns"].append({"message_id": current.get("message_id"), "reply_id": reply_id, "text": label,
+                                         "question": str(current.get("text") or "")[:400],
                                          "alternatives": [option["reply_id"] for option in live_options
                                                           if option["reply_id"] != reply_id]})
                 del attempt["turns"][:-12]
@@ -6297,13 +7047,39 @@ class Hub:
                                 and any(item.get("uid") == equipment and item.get("position") == 1
                                         for item in state.inventory.get("objects") or ()))
         anchored_reply = norm(guided.get("reply") or "").rstrip(".!? ") if prerequisite_changed else None
-        failed_replies = {attempt["branch"]["reply_id"] for attempt in quest_history
-                          if attempt.get("branch") and attempt["outcome"] == "no_quest_progress"
-                          and attempt["progress"] == progress and attempt["map_id"] == state.map_id
-                          and (attempt["npc_id"] == npc_id if npc_id is not None else attempt["actor_id"] == actor_id)
-                          and attempt["branch"]["message_id"] == current.get("message_id")
-                          and (anchored_reply is None
-                               or norm(attempt["branch"].get("text") or "").rstrip(".!? ") != anchored_reply)}
+        previous_stage_attempts = [
+            attempt for attempt in quest_history
+            if (attempt.get("progress") == progress and attempt["map_id"] == state.map_id
+                and (attempt["npc_id"] == npc_id if npc_id is not None else attempt["actor_id"] == actor_id))
+        ]
+        from .world.dialogue_branches import dialogue_attempt_trace, stage_evidence
+
+        current_attempt = run.job_spec.get("open_quest_dialogue") or {}
+        walked = current_attempt.get("turns", []) if (current_attempt.get("map_id") == state.map_id
+                    and current_attempt.get("actor_id") == actor_id and current_attempt.get("progress") == progress) else []
+        edges, branch_failures = stage_evidence(
+            [attempt for attempt in previous_stage_attempts if attempt.get("path_scoped")],
+            walked, current.get("message_id"), {option["reply_id"] for option in live_options},
+        )
+        advanced_replies = {
+            turn["reply_id"]: turn["next_message_id"]
+            for attempt in previous_stage_attempts
+            if not attempt.get("path_scoped")
+            for turn in attempt["turns"]
+            if turn.get("confirmed") and turn["message_id"] == current.get("message_id")
+            and turn.get("next_message_id") is not None
+        } | edges
+        failed_replies = {
+            attempt["branch"]["reply_id"] for attempt in previous_stage_attempts
+            if not attempt.get("path_scoped") and attempt.get("branch") and attempt["outcome"] == "no_quest_progress"
+            # Older histories could blame the last selected branch even if it
+            # reached another stage before the agent itself closed the dialog.
+            and (attempt.get("stage_receipts") or len(attempt["turns"]) == 1)
+            and attempt["branch"]["message_id"] == current.get("message_id")
+            and attempt["branch"]["reply_id"] not in advanced_replies
+            and (anchored_reply is None
+                 or norm(attempt["branch"].get("text") or "").rstrip(".!? ") != anchored_reply)
+        } | set(branch_failures)
         options = [option for option in live_options if option["reply_id"] not in failed_replies]
         if not options:
             run.set_state("paused", error="all live replies at this stage have already failed to advance the quest")
@@ -6349,6 +7125,25 @@ class Hub:
                     self.loop.call_soon(lambda: self.loop.create_task(self._advance_agent_goal(account_id)))
                 return True
 
+        from .ganymede import guide_dialogue_exceptions
+
+        guide = run.job_spec.get("guide_context") or {}
+        compiled = guide.get("guide") or {}
+        if guide.get("quest_id") == active_quest_id and compiled.get("source") == "ganymede":
+            excluded = guide_dialogue_exceptions(compiled, state.coords, live_options)
+            if excluded:
+                options = [option for option in options if option["reply_id"] not in excluded]
+                failed_replies.update(excluded)
+                if not options:
+                    run.set_state("paused", error="the only guide-permitted replies already failed here")
+                    return True
+        replay_id = next((reply for reply in edges if any(option["reply_id"] == reply for option in options)), None)
+        if replay_id is not None:
+            option = next(option for option in options if option["reply_id"] == replay_id)
+            send(option["reply_id"], str(option.get("text") or option["reply_id"]),
+                 "replay the confirmed path to the unresolved dialogue branch")
+            return True
+
         # A vendor can offer several products in dialogue. Bind the reply ID
         # to the missing ingredient's actual option text instead of trusting
         # a language model to reproduce the corresponding numeric ID.
@@ -6379,8 +7174,6 @@ class Hub:
         # Prefer an explicit walkthrough choice for this NPC when it uniquely
         # matches a currently available protocol reply.
         from .guide_resolver import guide_dialogue_choice, unique_quoted_reply
-        guide = run.job_spec.get("guide_context") or {}
-        compiled = guide.get("guide") or {}
         focus = run.job_spec.get("quest_objective_focus") or {}
         objectives = [item for item in (relevant_quest or {}).get("objectives") or ()
                       if not item.get("reached") and item.get("protocol_observed") is not False]
@@ -6473,23 +7266,72 @@ class Hub:
             sections = local_walkthrough(compiled, state.coords) + sections
         if starter_reference:
             sections = starter_reference["sections"] + sections
+        guide_steps = []
+        if compiled.get("source") == "ganymede" and state.coords is not None:
+            guide_steps = [line["text"] for row in compiled.get("route") or ()
+                           if row.get("coords") == list(state.coords)
+                           for line in row.get("instructions") or () if line.get("text")]
+        if not guide_steps:
+            guide_steps = [section[:750] for section in sections[:8]]
+        from .world.guide_actions import conditional_guide_replies, numbered_guide_reply, verified_guide_fact_reply
+
+        stated = numbered_guide_reply(guide_steps, current.get("text") or "", options)
+        if stated is not None and WorldState.from_scan(self._selected_result())._agent_dialog() == agent_dialog:
+            if self._agent_goals.get(account_id) is run and run.state in {"running", "waiting_confirmation"}:
+                send(stated["reply_id"], stated["text"], "the walkthrough explicitly names this reply to the current question")
+            return True
+        guide_pair = conditional_guide_replies(guide_steps, current.get("text") or "", live_options)
+        if guide_pair and (progress is None or npc_id is None or current.get("message_id") is None):
+            guide_pair = []
+        if guide_pair:
+            candidates = [option for reply_id in guide_pair for option in options if option["reply_id"] == reply_id]
+            if not candidates:
+                run.set_state("paused", error="all walkthrough branches for the current question failed")
+                return True
+            if branch_failures and len(candidates) == 1 and set(guide_pair) & branch_failures.keys():
+                candidate = candidates[0]
+                send(candidate["reply_id"], candidate["text"], "try the other walkthrough branch after the confirmed failure")
+                return True
         encounter = run.job_spec.get("open_quest_encounter") or {}
         if (encounter.get("actor_id") != actor_id or encounter.get("map_id") != state.map_id
                 or not any(quest.get("quest_id") == encounter.get("quest_id") and any(
                     objective.get("objective_id") == encounter.get("objective_id") and not objective.get("reached")
                     for objective in quest.get("objectives") or ()) for quest in active_quests)):
             encounter = {}
+        character_gender = None
+        if state.character.get("appearance_skins"):
+            character_gender = await asyncio.to_thread(self._game_data.character_appearance_gender, state.character)
+        used, maximum = state.inventory.get("weight"), state.inventory.get("weight_max")
+        facts = {
+            "character_gender": character_gender,
+            "free_pods": (maximum - used if type(used) is int and type(maximum) is int else None),
+            "prior_observed_outcomes": run.guidance[-3:] or None,
+        }
+        fact_reply = verified_guide_fact_reply(guide_steps, current.get("text") or "", options, facts)
+        if fact_reply is not None and WorldState.from_scan(self._selected_result())._agent_dialog() == agent_dialog:
+            if self._agent_goals.get(account_id) is run and run.state in {"running", "waiting_confirmation"}:
+                send(fact_reply["reply_id"], fact_reply["text"], "apply the walkthrough rule to the confirmed character state")
+            return True
+        dungeon = run.job_spec.get("quest_dungeon") or {}
+        dungeon_context = None
+        if dungeon and state.map_id in (dungeon["entrance"], *dungeon["rooms"]):
+            dungeon_context = {"name": dungeon["name"],
+                               "stage": "enter dungeon" if state.map_id == dungeon["entrance"] else "continue through dungeon"}
         decision_context = {"immediate_objective": (objective or {}).get("description") if starter_id is None else objectives[0],
+                            "verified_dungeon": dungeon_context,
                             "quest_already_active": relevant_quest is not None and starter_id is None,
                             "unfinished_objectives": objectives[:6], "coords": state.coords,
                             "quest_progress": progress,
+                            "confirmed_facts": facts,
                             "verified_encounter": encounter or None,
-                            "quest_dialogue_history": quest_history[-5:],
+                            "confirmed_next_stage_by_reply_id": advanced_replies,
+                            "quest_dialogue_history": [dialogue_attempt_trace(past)
+                                                       for past in previous_stage_attempts[-6:]],
                             "current_conversation": (run.job_spec.get("open_quest_dialogue") or {}).get("turns", [])[-6:],
                             "failed_reply_ids_at_this_stage": sorted(failed_replies),
                             "npcs_on_map": [{"entity_id": actor.id, "name": actor.name}
                                             for actor in state.actors.values() if actor.kind == "npc" and actor.alive][:20],
-                            "guide": "\n".join(sections)[:6000], "visible_ocr": visible,
+                            "guide_steps": guide_steps, "visible_ocr": visible,
                             "preceding_stage": history[-1] if history else None,
                             "pending_quest_id": starter_id or named_starter, "goal": run.goal}
         self._agent_llm_busy.add(account_id)
@@ -6500,6 +7342,10 @@ class Hub:
                 {**agent_dialog, "current": {**current, "options": options}},
                 ["close the dialogue only if none of its options can start the named quest or lead to its offer"]
                 if starter_id is not None else ["close the dialogue if it clearly serves a different purpose from the quest"])
+        except LLMError as exc:
+            if not guide_pair or "cite a confirmed fact or stay uncertain" not in str(exc):
+                raise
+            decision = {"decision": "uncertain"}
         finally:
             self._agent_llm_busy.discard(account_id)
         fresh_result = self._selected_result()
@@ -6530,7 +7376,11 @@ class Hub:
             run.set_state("running")
             run.say("system", "Dialogue changed while the reply was being chosen; reading the new dialogue stage.", kind="status")
             return True
-        if decision["decision"] == "reply":
+        if decision["decision"] == "uncertain" and guide_pair:
+            candidate = candidates[0]
+            send(candidate["reply_id"], candidate["text"],
+                 "test an untried walkthrough answer because its condition could not be verified")
+        elif decision["decision"] == "reply":
             reply_id = decision["reply_id"]
             label = next(str(option.get("text") or reply_id) for option in options if option["reply_id"] == reply_id)
             send(reply_id, label, decision["reason"], explain=True)
@@ -6603,7 +7453,8 @@ class Hub:
                                            same_action_on_unchanged_screen, resolve_information_action,
                                            normalize_observation, returned_to_baseline, initial_document_evidence,
                                            new_text_indices, player_context_menu, professions_panel, without_quest_tracker,
-                                           chat_only_update, scene_view_exit, settings_panel_visible)
+                                           chat_only_update, scene_view_exit, settings_panel_visible,
+                                           forgemage_workshop_visible)
         from .textnorm import norm
         if (result.get("dialog") or result.get("craft") or result.get("storage")
                 or (result.get("fight") or {}).get("active") or (result.get("market") or {}).get("house_open")):
@@ -6612,11 +7463,16 @@ class Hub:
         controller = getattr(self.agent.ctl, "inner", self.agent.ctl)
         process = self._profile_processes.get(profile or "")
         capture = (lambda: controller.capture_for_pid(process.pid)) if process is not None and hasattr(controller, "capture_for_pid") else controller.capture
+        profession = run.job_spec.get("profession_goal")
+        # A previous job can leave a private workshop open. The map-only OCR
+        # polygon can cut off its inventory header and the inactivity prompt.
+        check_full_window = bool(profession and (not run.last_action or run.job_spec.get("check_profession_overlay")))
         async def read():
             started = time.monotonic()
             frame = await asyncio.to_thread(capture)
             captured = time.monotonic()
-            raw = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, self._allowed_ocr_image(frame))
+            scan = frame.image if check_full_window else self._allowed_ocr_image(frame)
+            raw = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, scan)
             recognized = time.monotonic()
             self._combat_debug.record("client_ui_timing", {"profile": profile, "map_id": result.get("map_id"),
                 "capture_ms": round((captured-started)*1000, 1), "ocr_ms": round((recognized-captured)*1000, 1)})
@@ -6628,13 +7484,13 @@ class Hub:
         frame, lines = await read()
         if (self._selected_result().get("fight") or {}).get("active"):
             return True
-        notice = await self._release_notice_confirmation(frame, lines)
+        notice = await self._visible_information_confirmation(frame, lines)
         if (notice is not None and self._agent_goals.get(account_id) is run
                 and run.state == "running" and self._active_profile_id == profile
                 and self._selected_result().get("map_id") == result.get("map_id")
                 and not blocking_context(self._selected_result())):
-            await self.click_point(*notice, "acknowledge the visible release announcement")
-            run.say("system", "Dismissed the release announcement before sending a game action.", kind="status")
+            await self.click_point(*notice, "acknowledge the visible information popup")
+            run.say("system", "Dismissed the information popup before sending a game action.", kind="status")
             return True
         scene = run.job_spec.pop("scene_view_expected", None)
         if scene and scene["map_id"] == result.get("map_id"):
@@ -6657,8 +7513,11 @@ class Hub:
             run.set_state("running")
             run.say("system", "Closed the main menu that was intercepting input.", kind="status")
             return True
-        overlay = next(((label, detect) for label, detect in (("Options window", settings_panel_visible),
-                        ("Professions window", professions_panel), ("player menu", player_context_menu))
+        overlays = (("Options window", settings_panel_visible), ("Professions window", professions_panel),
+                    ("player menu", player_context_menu))
+        if check_full_window:
+            overlays += (("forgemagie workshop", forgemage_workshop_visible),)
+        overlay = next(((label, detect) for label, detect in overlays
                         if detect(lines)), None)
         if overlay:
             label, detect = overlay
@@ -6681,6 +7540,7 @@ class Hub:
             current = self._selected_result()
             return (current.get("map_id") != result.get("map_id")
                     or blocking_context(current) is not None)
+        run.job_spec.pop("check_profession_overlay", None)
         from PIL import Image
         import numpy as np
         masked = self._allowed_ocr_image(frame)
@@ -7210,6 +8070,242 @@ class Hub:
         self._agent_goal_store.save(run)
         return False
 
+    async def _advance_forgemage_training(self, run, step, result, state):
+        from .world.forgemagie import training_pair
+
+        inventory = result.get("inventory") or {}
+        job = next((row for row in result.get("jobs") or () if row["job_id"] == step["job_id"]), None)
+        if inventory.get("observed") is not True or not job or type(job.get("xp")) is not int:
+            run.set_state("waiting_confirmation")
+            self._schedule_farming_recheck(run.account_id, delay_s=2)
+            return
+        step["level"] = job["level"]
+        totals = step.setdefault("progress", {"attempts": 0, "xp_gained": 0})
+        totals.update(level=job["level"], target_level=step["target_level"])
+        failures = step.setdefault("failures", {})
+        attempt = step.get("attempt")
+        if attempt and (receipt := attempt.get("receipt")):
+            totals["attempts"] += receipt["runes_spent"]
+            totals["xp_gained"] += receipt["xp_gained"]
+            key = f"{attempt['item_id']}:{attempt['rune_id']}"
+            failures[key] = 0 if receipt["xp_gained"] else failures.get(key, 0) + 1
+            step.pop("attempt")
+            attempt = None
+            self._agent_goal_store.save(run)
+        if attempt and attempt.get("submitted"):
+            await self._advance_forgemage_workflow(run, attempt, result, state)
+            return
+        if step["level"] >= step["target_level"]:
+            run.set_state("waiting_confirmation")
+            self._agent_goal_store.save(run)
+            self._schedule_farming_recheck(run.account_id, delay_s=.1)
+            return
+        if not attempt:
+            skill = self._game_data._table("skills")[step["skill_id"]]
+            levels = {row["job_id"]: row["level"] for row in result["jobs"] if type(row.get("level")) is int}
+            pair = await asyncio.to_thread(training_pair, self._game_data, skill, inventory, job["level"], failures, levels)
+            if self._agent_goals.get(run.account_id) is not run or run.state != "running":
+                return
+            if not pair:
+                raise ValueError(f"{step['name']} has no remaining compatible equipment and rune combination")
+            item = self._game_data.item_info(pair["item_id"])["name"]
+            rune = self._game_data.item_info(pair["rune_id"])["name"]
+            craft_equipment = pair.pop("craft_equipment", False)
+            attempt = {**pair, "skill_id": step["skill_id"], "workshop_map_id": step["workshop_map_id"],
+                       "job_id": step["job_id"], "name": f"{rune} on {item}"}
+            step["attempt"] = attempt
+            if craft_equipment:
+                workflow = run.job_spec["workflow"]
+                ordered = workflow["steps"]
+                step["status"] = "pending"
+                ordered.insert(workflow["current_index"],
+                               {"id": max(row["id"] for row in ordered) + 1, "type": "craft",
+                                "status": "pending", "item_id": pair["item_id"], "quantity": 1, "crafted": 0})
+                run.say("system", f"Preparing {item} through its recipe for {step['name']} practice.", kind="status")
+                run.set_state("waiting_confirmation")
+                self._agent_goal_store.save(run)
+                self._schedule_farming_recheck(run.account_id, delay_s=.1)
+                return
+            self._agent_goal_store.save(run)
+
+        scope = {"forgemage_step_id": step["id"]}
+        stock = ingredient_stock(inventory)
+        requirements = [{"item_id": gid, "missing": count} for gid, count in (
+            (attempt["item_id"], 1), (attempt["rune_id"], 10)) if not stock.get(gid)]
+        if requirements or run.job_spec.get("quest_resource_purchase"):
+            if await self._advance_quest_resource_purchase(run, result, requirements, scope):
+                return
+            if requirements:
+                raise ValueError(f"no verified auction for {attempt['name']}")
+        await self._advance_forgemage_workflow(run, attempt, result, state)
+
+    async def _advance_forgemage_workflow(self, run, step, result, state):
+        if step.get("submitted"):
+            from .world.forgemagie import forgemage_receipt
+            checkpoint = step["submitted"]
+            if ((result.get("character") or {}).get("entity_id") == checkpoint.get("character_id")
+                    and (result.get("flow") or {}).get("client_port") == checkpoint.get("client_port")
+                    and (receipt := forgemage_receipt(checkpoint, result))):
+                step["receipt"] = receipt
+                run.set_state("waiting_confirmation")
+                self._agent_goal_store.save(run)
+                self._schedule_farming_recheck(run.account_id, delay_s=.1)
+                return
+            raise ValueError("the prior rune attempt is unresolved; it will not be repeated")
+        if (result.get("inventory") or {}).get("observed") is not True:
+            raise ValueError("the bag must be observed before the rune attempt")
+        stock = ingredient_stock(result["inventory"])
+        if not stock.get(step["item_id"]) or not stock.get(step["rune_id"]):
+            raise ValueError(f"the bag lacks the equipment or rune for {step['name']}")
+        equipment = [row for row in result["inventory"]["objects"]
+                     if row.get("gid") == step["item_id"] and row.get("position") == 63]
+        if len(equipment) != 1 or equipment[0].get("quantity") != 1 or type(equipment[0].get("uid")) is not int:
+            raise ValueError("the equipment must resolve to one unique unequipped item")
+        job = next((row for row in result.get("jobs") or () if row["job_id"] == step["job_id"]), None)
+        if not job or type(job.get("xp")) is not int:
+            raise ValueError("waiting for confirmed forgemagie experience")
+        if job["level"] < self._game_data.item_info(step["item_id"])["level"]:
+            raise ValueError("the forgemagie level is below the item's level")
+        if state.map_id is None:
+            self._wait_for_live_map(run)
+            return
+        if not step.get("overlay_checked"):
+            await self._dismiss_visible_main_menu(self._active_profile_id)
+            step["overlay_checked"] = True
+        if self._agent_goals.get(run.account_id) is not run or run.state != "running":
+            return
+        if state.map_id != step["workshop_map_id"]:
+            args = {"map_id": step["workshop_map_id"]}
+            execution = self.execute_agent_intent("navigate_to_map", args, "reach the forgemagie workshop", native=True)
+            run.record({"action": "navigate_to_map", "args": args}, f"Go to the workshop for {step['name']}.")
+            run.set_state("waiting_confirmation" if execution.get("sent") else "running")
+            return
+        station, zone = self._workshop_on_current_map(state, result, step["skill_id"])
+        if station is None and zone is not None and zone != -1:
+            self.start_world_navigation(state.map_id, target_zone_id=zone, native=True)
+            run.set_state("waiting_confirmation")
+            return
+        if station is None:
+            raise ValueError("the live map has no reachable station for this forgemagie skill")
+        await self._perform_forgemage_attempt(run, step, result, station, job, equipment[0]["uid"])
+
+    async def _perform_forgemage_attempt(self, run, step, result, station, job, item_uid):
+        from .perception.forgemagie import (exact_label, forge_equipment_slot, forge_rune_slots, forge_skill_option,
+                                           select_forge_inventory_item)
+        from .world.forgemagie import forgemage_receipt
+
+        profile = self._active_profile_id
+        character = result["character"]["entity_id"]
+        port = (result.get("flow") or {}).get("client_port")
+        controller = getattr(self.agent.ctl, "inner", self.agent.ctl)
+        process = self._profile_processes.get(profile or "")
+        if process is None or port is None:
+            raise ValueError("the workshop requires a live connection for the selected Dofus window")
+
+        def verify():
+            live = self._selected_result()
+            if (self._agent_goals.get(run.account_id) is not run or run.state != "running"
+                    or profile != self._active_profile_id or run.account_id != self.account_manager.active_account_id
+                    or live.get("map_id") != step["workshop_map_id"] or (live.get("fight") or {}).get("active")
+                    or (live.get("character") or {}).get("entity_id") != character
+                    or (live.get("flow") or {}).get("client_port") != port):
+                raise ValueError("the character, action or map changed during forgemagie")
+            return live
+
+        async def read():
+            verify()
+            frame = await asyncio.to_thread(controller.capture_for_pid, process.pid)
+            lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, frame.image)
+            verify()
+            return frame, lines
+
+        async def act(action):
+            verify()
+            if not await self._execute_profile_action(action):
+                raise ValueError("the forgemagie action has no verified target window")
+
+        async def point(frame, target, kind="click"):
+            await act({"kind": kind, "x": target[0] / frame.scale, "y": target[1] / frame.scale,
+                       "exact": True, "reason": "forgemagie workshop"})
+
+        skill = self._game_data._table("skills")[step["skill_id"]]
+        skill_name = self._game_data._texts()[skill["nameId"]]
+        item = self._game_data.item_info(step["item_id"])["name"]
+        rune = self._game_data.item_info(step["rune_id"])["name"]
+        frame, lines = await read()
+        if not (exact_label(lines, skill_name) and exact_label(lines, "Inventaire")):
+            menu = forge_skill_option(lines, skill_name)
+            if menu is None:
+                element = next(entry for entry in result["interactives"] if entry["id"] == station)
+                await self.use_interactive(station, element["cell"], native=True, resolve_menu=False)
+                for _ in range(3):
+                    await asyncio.sleep(.35)
+                    frame, lines = await read()
+                    menu = forge_skill_option(lines, skill_name)
+                    if menu:
+                        break
+            if menu is None:
+                raise ValueError(f"could not verify the {skill_name} workshop option")
+            await point(frame, menu)
+            await asyncio.sleep(.6)
+            frame, lines = await read()
+        # A newly opened panel may have no recognized empty-state text.
+        # The stat headings appear only after an item is staged. Resolve the
+        # exact bag item by tooltip before staging, then verify the slot again.
+        if not (exact_label(lines, "Pa") and exact_label(lines, "Ra")):
+            await select_forge_inventory_item(read, act, skill_name, item, "cmd" if sys.platform == "darwin" else "ctrl")
+            for delay in (.15, .35, .65):
+                await asyncio.sleep(delay)
+                frame, lines = await read()
+                if exact_label(lines, "Pa") and exact_label(lines, "Ra"):
+                    break
+        equipment = forge_equipment_slot(lines, skill_name)
+        if equipment is None:
+            raise ValueError("could not locate the staged equipment slot")
+        slots = forge_rune_slots(lines, step["characteristic"])
+        if not slots:
+            raise ValueError(f"the staged equipment has no verified {step['characteristic']} rune row")
+        await point(frame, equipment, "move")
+        await asyncio.sleep(.65)
+        frame, lines = await read()
+        if exact_label(lines, item) is None:
+            raise ValueError(f"the workshop slot did not confirm {item}")
+        for slot in slots:
+            await point(frame, slot, "move")
+            await asyncio.sleep(.65)
+            frame, lines = await read()
+            if exact_label(lines, rune):
+                break
+        else:
+            raise ValueError(f"the rune row did not show a {rune} tooltip")
+
+        live = verify()
+        stock = ingredient_stock(live["inventory"])
+        latest_job = next((row for row in live.get("jobs") or () if row["job_id"] == step["job_id"]), None)
+        if not latest_job or latest_job.get("xp") != job["xp"] or not stock.get(step["rune_id"]):
+            raise ValueError("the rune or starting XP changed while preparing the attempt")
+        step["submitted"] = {"character_id": character, "client_port": port, "runes": stock[step["rune_id"]],
+                             "rune_id": step["rune_id"], "job_id": step["job_id"],
+                             "xp": job["xp"], "offset": latest_job.get("update_offset") or 0,
+                             "item_uid": item_uid, "item_id": step["item_id"],
+                             "result_offset": (live.get("forgemage_result") or {}).get("offset", -1)}
+        self._agent_goal_store.save(run)
+        await point(frame, slot)
+        for _ in range(25):
+            await asyncio.sleep(.35)
+            if receipt := forgemage_receipt(step["submitted"], verify()):
+                step["receipt"] = receipt
+                outcome = "The attempt failed. " if receipt["outcome"] == "failed" else ""
+                run.say("system", f"Confirmed one {rune} on {item}. {outcome}Profession XP +{receipt['xp_gained']}.",
+                        kind="status")
+                self._agent_goal_store.save(run)
+                await act({"kind": "key", "key": "escape", "reason": "close completed forgemagie workshop"})
+                run.set_state("waiting_confirmation")
+                self._schedule_farming_recheck(run.account_id, delay_s=.1)
+                return
+        spent = stock[step["rune_id"]] - ingredient_stock(verify()["inventory"]).get(step["rune_id"], 0)
+        raise ValueError(f"rune attempt submitted; {spent} rune(s) confirmed spent, no fresh XP gain confirmed")
+
     async def _advance_workflow(self, run: AgentGoalRun, result: dict, state: WorldState) -> bool:
         """Schedule the current ordered work step; return False to run a gathering job."""
         workflow = run.job_spec["workflow"]
@@ -7217,6 +8313,15 @@ class Hub:
         step = next_work_step(workflow, inventory)
         self._agent_goal_store.save(run)
         if step is None:
+            if profession := run.job_spec.pop("then_professions", None):
+                run.job_spec["completed_training"] = workflow["steps"]
+                run.job_spec["profession_goal"] = profession
+                run.job_spec["workflow"] = {"title": "Profession progression", "steps": [], "current_index": 0}
+                run.set_state("waiting_confirmation")
+                self._agent_goal_store.save(run)
+                run.say("system", "Starting the profession plan from the current bag and job levels.", kind="status")
+                self._schedule_farming_recheck(run.account_id, delay_s=.1)
+                return True
             run.complete("ordered workflow completed", {"workflow": workflow["title"]})
             run.say("system", f"Workflow {workflow['title']} complete.", kind="status")
             return True
@@ -7273,6 +8378,12 @@ class Hub:
             else:
                 subgoal = self._make_hunting_subgoal(result, item["item_id"], item["target_quantity"],
                                                      region=step.get("region"), monster=step.get("monster"))
+                location = step.get("location") or {}
+                if location.get("evidence") == "observed_drop_habitat":
+                    subgoal["regional_target_map"] = location["map_id"]
+                    subgoal["potential_drop_monster_ids"] = location["monster_ids"]
+                    if location.get("required_weapon_gid"):
+                        subgoal["required_weapon_gid"] = location["required_weapon_gid"]
             subgoal.update({"source": "ordered workflow", "workflow_step_id": step["id"]})
             run.job_spec["quest_subgoal"] = subgoal
             names = [f"{self._game_data.item_info(item['item_id']).get('name') or item['item_id']} {item['have']}/{item['target_quantity']}" for item in progress]
@@ -7352,6 +8463,8 @@ class Hub:
             target, target_zone = destination
             proposal = {"action": "navigate_to_map", "args": {"map_id": target, **({"target_zone_id": target_zone} if target_zone is not None else {})}, "reason": "reach the workflow recipe workshop"}
         execution = self.execute_agent_intent(proposal["action"], proposal["args"], proposal["reason"], native=True)
+        if proposal["action"] == "navigate_to_map" and execution.get("sent"):
+            self._remember_goal_route(run, result, proposal["args"])
         run.record(proposal, f"Workflow step {step['id']}: preparing {recipe['name']}.")
         run.say("system", f"Workflow step {step['id']}: heading to the workshop for {recipe['name']} ({step['crafted']}/{step['quantity']}).", kind="status")
         run.set_state("waiting_confirmation" if execution.get("sent") else "running")
@@ -7528,6 +8641,7 @@ class Hub:
             return True
         trip = {"stage": "outbound", "step_id": step_id, "direction": "withdraw" if targets is not None else "deposit",
                 "character_id": ident, "origin_map": state.map_id, "origin_zone": zone, "origin_cell": cell,
+                "continue_from_bank": bool(run.job_spec.get("profession_goal") or run.job_spec.get("then_professions")),
                 "portal_required": incarnam, "itinerary": itinerary, "threshold": threshold, "confirmed": [],
                 "targets": targets, "policy": {key: policy[key] for key in ("items", "all_resources", "all_items")
                                                if policy and key in policy}, "reserved": reserved}
@@ -7540,6 +8654,13 @@ class Hub:
     def _advance_workflow_bank(self, run, result, state) -> bool:
         """Take one native bank action after reconciling its last acknowledgement."""
         trip = run.job_spec["bank_trip"]
+        profession = run.job_spec.get("profession_goal") or run.job_spec.get("then_professions")
+        if profession and not trip.get("continue_from_bank"):
+            trip["continue_from_bank"] = True
+            trigger = profession.get("bank_at_pods")
+            if (trip["direction"] == "deposit" and trip["step_id"] is None
+                    and trigger is not None and trip["threshold"] == trigger):
+                trip["threshold"] = min(50, max(1, trigger - 20))
         inventory, storage = result.get("inventory") or {}, result.get("storage") or {}
         if state.map_id is None or state.character.get("entity_id") is None:
             self._wait_for_live_map(run)
@@ -7565,11 +8686,29 @@ class Hub:
 
         pending = trip.get("pending_transfer")
         if pending and pending.get("issued"):
-            if ((result.get("flow") or {}).get("client_port") != pending.get("client_port")
-                    or not bank_transfer_confirmed(pending, inventory, storage)):
+            same_flow = (result.get("flow") or {}).get("client_port") == pending.get("client_port")
+            fresh_stock = bank_stock(storage) if not same_flow else None
+            items = pending.get("items") or [pending]
+            if not same_flow and not storage:
+                # Reopen the bank to reconcile against fresh balances after reconnecting.
+                pending = None
+            elif not same_flow and (fresh_stock is None or inventory.get("observed") is not True):
+                run.set_state("waiting_confirmation")
+                self._schedule_farming_recheck(run.account_id, delay_s=1)
+                return True
+            elif fresh_stock is not None and inventory.get("observed") is True and all(
+                fresh_stock.get(item["item_id"], 0) == item["bank_before"]
+                and ingredient_stock(inventory).get(item["item_id"], 0) == item["bag_before"]
+                for item in items
+            ):
+                run.say("system", "Bank and bag quantities are unchanged after reconnecting. Retrying the transfer.", kind="status")
+            elif not bank_transfer_confirmed(pending, inventory, storage, reopened=not same_flow):
                 raise ValueError("the last bank transfer is unresolved; reconcile its bag and bank quantities before resuming")
-            trip["confirmed"].append({key: pending.get(key) for key in ("item_id", "name", "quantity", "pods_freed")})
-            run.say("system", f"Confirmed {trip['direction']} of {pending['quantity']} × {pending['name']}.", kind="status")
+            else:
+                trip["confirmed"].extend({key: item.get(key) for key in ("item_id", "name", "quantity", "pods_freed")}
+                                         for item in items)
+                label = f"{len(items)} selected stacks" if len(items) > 1 else f"{items[0]['quantity']} × {items[0]['name']}"
+                run.say("system", f"Confirmed {trip['direction']} of {label}.", kind="status")
         if pending:
             trip.pop("pending_transfer")
             self._agent_goal_store.save(run)
@@ -7591,9 +8730,13 @@ class Hub:
             if dialog:
                 raise ValueError("close the open dialogue before returning from the bank")
             zone = self._world_graph_zone(state.map_id, state.character.get("cell"))
-            if state.map_id != trip["origin_map"] or (trip["origin_zone"] is not None and zone != trip["origin_zone"]):
+            from_bank = trip.get("continue_from_bank") and state.map_id == ASTRUB_BANK_MAP
+            if not from_bank and (state.map_id != trip["origin_map"]
+                                  or (trip["origin_zone"] is not None and zone != trip["origin_zone"])):
                 return navigate(trip["origin_map"], trip["origin_zone"])
-            if state.character.get("cell") != trip["origin_cell"]:
+            if from_bank:
+                run.say("system", "Banking complete. Continuing to the next profession task from the bank.", kind="status")
+            elif state.character.get("cell") != trip["origin_cell"]:
                 if not trip.get("return_cell_attempted"):
                     destination = trip["origin_cell"]
                     if pack_obscured_by_player(state, destination) and not trip.get("return_uncover_attempted"):
@@ -7631,20 +8774,41 @@ class Hub:
                 run.set_state("waiting_confirmation")
                 self._schedule_farming_recheck(run.account_id, delay_s=1)
                 return True
+            session = [(result.get("flow") or {}).get("client_port"), storage.get("opened_offset")]
+            if trip.get("selection_session") != session:
+                trip["selection_session"] = session
+                trip.pop("unverified_stacks", None)
+                trip.pop("batch_unavailable_at", None)
             trip["stage"] = "transferring"
             candidates = bank_candidates(trip, inventory, storage, self._game_data.item_info)
-            if not candidates or (trip["threshold"] is not None
-                                  and not pods_threshold_reached(inventory, trip["threshold"])):
+            unload_to = trip["threshold"]
+            if profession and unload_to is not None and trip["direction"] == "deposit":
+                workflow = run.job_spec["workflow"]
+                index = workflow["current_index"]
+                work = workflow["steps"][index] if index < len(workflow["steps"]) else {}
+                trigger = profession.get("bank_at_pods")
+                if trigger is not None and trip["step_id"] is None:
+                    unload_to = profession_unload_threshold(inventory, work, trigger, unload_to,
+                                                          self._game_data.item_info)
+            if not candidates or (unload_to is not None and not pods_threshold_reached(inventory, unload_to)):
                 run.job_spec["bank_memory"] = {"character_id": trip["character_id"], "stock": bank_stock(storage)}
                 trip["stage"] = "returning"
                 self._agent_goal_store.save(run)
                 return queue("bank_close", self._close_bank_storage(), {"storage": "closed"},
                              "Waiting for the bank to close")
-            transfer = bank_transfer_checkpoint(candidates[0], inventory, storage, direction=trip["direction"])
+            visible = (visible_bank_batch(candidates, inventory) if trip["direction"] == "deposit"
+                       and trip.get("batch_unavailable_at") != storage.get("opened_offset") else [])
+            if len(visible) > 1:
+                items = [bank_transfer_checkpoint(row, inventory, storage, direction="deposit") for row in visible]
+                transfer = {"items": items, "direction": "deposit",
+                            "bank_opened_offset": storage["opened_offset"], "bank_item_offset": storage["last_item_offset"]}
+            else:
+                transfer = bank_transfer_checkpoint(candidates[0], inventory, storage, direction=trip["direction"])
             transfer["client_port"] = (result.get("flow") or {}).get("client_port")
             trip["pending_transfer"] = transfer
             self._agent_goal_store.save(run)
             return queue("bank_transfer", self._send_bank_transfer(run, transfer), {"bank_transfer": transfer},
+                         f"Waiting to confirm {trip['direction']} of {len(visible)} selected stacks" if len(visible) > 1 else
                          f"Waiting to confirm {trip['direction']} of {transfer['quantity']} × {transfer['name'] or transfer['item_id']}")
 
         if trip["stage"] == "transferring":
@@ -7693,10 +8857,13 @@ class Hub:
             raw_dialog = result.get("dialog") or {}
             current = raw_dialog.get("current") or (raw_dialog.get("stages") or [raw_dialog])[-1]
             if current.get("message_id") in ASTRUB_BANK_FEE_MESSAGES:
-                params = current.get("params") or ()
-                fee = str(params[0]).strip() if params else ""
+                fee = (current.get("reply_kamas_costs") or {}).get(str(replies[0]["reply_id"]))
+                if fee is None:
+                    params = current.get("params") or ()
+                    quote = str(params[0]).strip() if params else ""
+                    fee = int(quote) if quote.isdecimal() else None
                 kamas = inventory.get("kamas")
-                if not fee.isdecimal() or type(kamas) is not int or int(fee) > kamas:
+                if type(fee) is not int or type(kamas) is not int or not 0 <= fee <= kamas:
                     raise ValueError("the quoted bank fee is unknown or exceeds the available kamas")
             return queue("bank_open", self.choose_dialog_reply(replies[0]["reply_id"], native=True), {"storage": "bank"},
                          "Waiting for the Astrub bank inventory")
@@ -7706,8 +8873,10 @@ class Hub:
                   and norm(str(actor.name or "")) in names]
         if not actors or (len(names) == 1 and len(actors) != 1):
             raise ValueError(f"{' or '.join(names)} is not uniquely visible on the current map")
-        # Prefer the teller observed opening a bank in the recorded visit.
-        actor = min(actors, key=lambda actor: (names.index(norm(actor.name or "")), actor.id))
+        # Either known teller can open this bank. An NPC hidden behind
+        # another player cannot be made clickable by moving our character.
+        actor = min(actors, key=lambda actor: (player_obscures_cell(state, actor.cell, aim_above=True),
+                                               names.index(norm(actor.name or "")), actor.id))
         expected["bank_dialog_actor"] = actor.id
         return queue("bank_talk", self.talk_to_npc(actor.id, actor.cell, native=True), expected,
                      f"Waiting for {actor.name}")
@@ -7901,14 +9070,19 @@ class Hub:
                     return
                 completed = {quest.get("quest_id") for quest in journal.get("completed") or ()}
                 active = {quest.get("quest_id") for quest in journal.get("active") or ()}
-                if "start_only_ids" not in guide_goal:
-                    detail = await asyncio.to_thread(self._guide_library.detail, guide_goal["id"])
-                    guide_goal["start_only_ids"] = sorted(guide_start_only_ids(detail["steps"]))
+                if guide_goal.get("milestone_version") != GUIDE_MILESTONE_VERSION:
+                    start_only = []
+                    if guide_goal.get("target_quest_id") is None:
+                        detail = await asyncio.to_thread(self._guide_library.detail, guide_goal["id"])
+                        start_only = sorted(guide_start_only_ids(detail["steps"]))
+                    guide_goal.update(start_only_ids=start_only, milestone_version=GUIDE_MILESTONE_VERSION)
                 activated = active & set(guide_goal["start_only_ids"])
                 guide_quest_allowed = guide_quest_availability(self._game_data, result)
                 available_ids = [ident for ident in guide_goal["quest_ids"]
                                  if ident not in activated and guide_quest_allowed(ident)]
                 if set(available_ids) <= completed:
+                    if self._close_completed_quest_dialogue(run, result, allow_terminal=True):
+                        return
                     run.complete("Dofus confirmed all tracked guide milestones",
                                  {"source": "game", "guide_id": guide_goal["id"], "activated_only_ids": sorted(activated - completed)})
                     return
@@ -7948,6 +9122,8 @@ class Hub:
                 resolved_goal_quest = (self._game_data.resolve_quest_from_goal(run.goal)
                                        if not success_goal else {"found": False, "reason": "goal names success(es)"})
             evidence = None if guide_goal else quest_completion_evidence(result, success_goal, resolved_goal_quest)
+            if evidence and self._close_completed_quest_dialogue(run, result, allow_terminal=True):
+                return
             if evidence and not blocking_context(result):
                 run.complete("Dofus confirmed the requested quest completion", {"source": "game", **evidence})
                 run.say("system", "Dofus confirmed the requested quest goal is complete.", kind="status")
@@ -7960,6 +9136,16 @@ class Hub:
                 int(item["quest_id"]) for item in (result.get("quests") or {}).get("completed") or ()
                 if isinstance(item, dict) and item.get("quest_id") is not None
             }
+            route_unlock = run.job_spec.get("quest_route_unlock")
+            if route_unlock and route_unlock["quest_id"] in known_completed_ids:
+                run.job_spec.pop("quest_route_unlock", None)
+                run.job_spec.pop("quest_objective_focus", None)
+                run.job_spec.pop("planned_goal_route", None)
+                run.say("system", "Dofus confirmed the route prerequisite. Returning to the original hunt.", kind="status")
+                route_unlock = None
+            if route_unlock:
+                guide_target = route_unlock["quest_id"]
+                success_goal, resolved_goal_quest = [], {"found": True, "quest_id": guide_target}
             named_starter = select_quest_starter(run.goal, resolved_goal_quest, success_goal,
                                                   known_active_ids, known_completed_ids)
             state = WorldState.from_scan(result)
@@ -8026,6 +9212,10 @@ class Hub:
                              or run.job_spec.get("quest_resource_purchase"))
             intentional_auction = intentional_auction or bool(buying_access and result.get("map_id") == buying_access["map_id"])
             blocker = blocking_context(result, intentional_market=intentional_auction)
+            if (run.job_kind in {"questing", "supervisor"} and blocker in {None, "auction"}
+                    and not run.job_spec.get("quest_subgoal")
+                    and await self._prepare_guide_dungeon_hunt(run, quest_work_plan(), state, result, blocker)):
+                return
             if (run.job_kind in {"questing", "supervisor"} and blocker in {None, "dialogue"}
                     and any(item.get("type_id") == 14 and not item.get("reached") and not item.get("map_id")
                             for quest in active_quests or () for item in quest.get("objectives") or ())
@@ -8047,6 +9237,8 @@ class Hub:
                 finally:
                     run.job_spec.pop("goal_recovery_context", None)
             if self._retry_finished_quest_dialogue(run, state, active_quests or (), blocker, result):
+                return
+            if self._advance_dialogue_branch_retry(run, state, result, blocker):
                 return
             if blocker == "fight":
                 # Combat owns input until the fight ends, even when it was
@@ -8107,6 +9299,18 @@ class Hub:
                 run.say("system", "Auction house is open; closing it before continuing the goal.", kind="status")
                 return
             workflow_step = next_work_step(workflow, result.get("inventory") or {}) if workflow else None
+            if workflow_step and workflow_step["type"] in {"forgemage", "forgemage_train"}:
+                try:
+                    if workflow_step["type"] == "forgemage_train":
+                        await self._advance_forgemage_training(run, workflow_step, result, state)
+                    else:
+                        await self._advance_forgemage_workflow(run, workflow_step, result, state)
+                except (ValueError, RuntimeError) as exc:
+                    if run.state in {"running", "waiting_confirmation"}:
+                        run.set_state("paused", error=str(exc))
+                        run.say("system", str(exc), kind="error")
+                        self._schedule_failure_screenshot("forgemage", str(exc), profile_id=self._active_profile_id)
+                return
             workflow_recipe = (self._game_data.recipe_info(workflow_step["item_id"])
                                if workflow_step and workflow_step.get("type") == "craft" else None)
             matching_workflow_workshop = bool(workflow_recipe and state.craft
@@ -8251,7 +9455,9 @@ class Hub:
                     and pods_threshold_reached(state.inventory, threshold)):
                 # Leave room for another full gathering circuit after the
                 # round trip. Keep the start threshold independent.
-                unload_to = min(50, max(1, threshold - 20)) if workflow_step["type"] == "mixed" else threshold
+                profession = run.job_spec.get("profession_goal") or run.job_spec.get("then_professions")
+                unload_to = (min(50, max(1, threshold - 20))
+                             if workflow_step["type"] == "mixed" or profession else threshold)
                 await self._start_workflow_bank(run, result, state, policy={"all_resources": True}, threshold=unload_to)
                 return
             if workflow and (run.job_spec.get("quest_subgoal") or {}).get("source") == "workflow mixed":
@@ -8535,9 +9741,24 @@ class Hub:
                                     "on the maps allowed by the drop rules.", kind="status")
                             self._agent_goal_store.save(run)
                 requirement = delivery_requirement(delivery_objective or {}, state.inventory)
-                if requirement and subgoal is None and blocker in (None, "auction"):
+                if requirement and blocker in (None, "auction"):
+                    from .world.auction_purchase import ASTRUB_AUCTION_BOARDS
+
                     group = delivery_batch(delivery_quest, delivery_objective, state.inventory)
                     missing = [need for need in group if need.get("missing")]
+                    bulk_purchase = (len(group) > 1 and missing and all(
+                        self._game_data.item_info(need["item_id"]).get("category_id") in ASTRUB_AUCTION_BOARDS
+                        for need in missing))
+                    single_ingredient_hunt = (
+                        subgoal and subgoal.get("source") == "quest delivery"
+                        and subgoal.get("quest_id") == delivery_quest["quest_id"]
+                        and not subgoal.get("gatherable_item_ids"))
+                    if bulk_purchase and single_ingredient_hunt and blocker is None:
+                        run.record_job_result(subgoal, "superseded", "resolved the delivery as a batch of tradable items")
+                        run.job_spec.pop("quest_subgoal", None)
+                        run.job_spec.pop("planned_goal_route", None)
+                        subgoal = None
+                if requirement and subgoal is None and blocker in (None, "auction"):
                     local_ids = set()
                     region = (result.get("map_position") or {}).get("area_name")
                     if not run.job_spec.get("quest_resource_purchase") and missing and blocker is None and region:
@@ -8559,8 +9780,7 @@ class Hub:
                             self._focus_quest_objective(run, delivery_quest, delivery_objective)
                             self._agent_goal_store.save(run)
                     if subgoal is None and (run.job_spec.get("quest_resource_purchase") or
-                            (len(group) > 1 and not requirement.get("missing") and missing
-                             and any(need["item_id"] not in local_ids for need in missing))):
+                            bulk_purchase):
                         purchase_scope = {"quest_id": delivery_quest["quest_id"], "step_id": delivery_quest.get("step_id"),
                                           "map_id": delivery_objective["map_id"],
                                           "npc_id": (delivery_objective.get("parameters") or {}).get("parameter0")}
@@ -8615,6 +9835,18 @@ class Hub:
                         run.say("system", f"Need {requirement['missing']} more {requirement.get('name') or requirement['item_id']}; "
                                 f"hunting {names} in {habitat['subarea_name']}.", kind="status")
                         self._agent_goal_store.save(run)
+                    elif not sources and subgoal is None and not self._game_data.gathering_requirements(
+                            {requirement["item_id"]}):
+                        recipe = self._game_data.recipe_info(requirement["item_id"])
+                        if recipe:
+                            known_jobs = {job.get("job_id"): job.get("level") for job in result.get("jobs") or ()}
+                            if (known_jobs.get(recipe["job_id"]) or 0) < recipe["level"]:
+                                purchase_scope = {"quest_id": delivery_quest["quest_id"],
+                                                  "step_id": delivery_quest.get("step_id"),
+                                                  "map_id": delivery_objective["map_id"],
+                                                  "npc_id": (delivery_objective.get("parameters") or {}).get("parameter0")}
+                                if await self._advance_quest_resource_purchase(run, result, [requirement], purchase_scope):
+                                    return
                 if (subgoal and subgoal.get("entry_weapon_gid") and blocker in {None, "auction"}
                         and await self._advance_quest_habitat_access(run, subgoal, result)):
                     return
@@ -8675,10 +9907,27 @@ class Hub:
                     targets = [target for target in targets if target["objective_id"] == hunt_objective["objective_id"]]
                     profile = self._active_profile_id
                     def find_habitat():
-                        return self._reachable_quest_habitat(targets, result, allow_other_areas=True)
-                    habitat = await asyncio.to_thread(find_habitat)
+                        habitat = self._reachable_quest_habitat(
+                            targets, result, allow_other_areas=True, plan_quest_gates=True)
+                        gates = (habitat or {}).get("entry_quest_ids") or []
+                        unlock = self._hunt_route_unlock(gates, result) if gates and not route_unlock else None
+                        return habitat, gates, unlock
+                    habitat, gates, unlock = await asyncio.to_thread(find_habitat)
                     if (self._agent_goals.get(account_id) is not run or run.state not in {"running", "waiting_confirmation"}
                             or self._active_profile_id != profile or self._farm_world_changed(result, self._selected_result())):
+                        return
+                    if gates:
+                        names = ", ".join(self._game_data.quest_info(gate).get("name") or str(gate) for gate in gates)
+                        if unlock is None or unlock == selected_quest.get("quest_id"):
+                            run.last_narration = f"Access to {habitat['subarea_name']} requires {names}."
+                            run.say("system", run.last_narration, kind="status")
+                            run.set_state("paused", error=run.last_narration)
+                            return
+                        run.job_spec["quest_route_unlock"] = {"quest_id": unlock}
+                        run.job_spec.pop("quest_objective_focus", None)
+                        run.job_spec.pop("planned_goal_route", None)
+                        run.say("system", f"Access to {habitat['subarea_name']} requires {names}. Starting the reachable prerequisite.", kind="status")
+                        retry_from_live_dialogue = True
                         return
                     if habitat:
                         self._focus_quest_objective(run, selected_quest, hunt_objective)
@@ -9087,7 +10336,7 @@ class Hub:
                     # If a targeted hunt is already in combat, hand the whole
                     # turn sequence to the verified deterministic solver.
                     if (result.get("fight") or {}).get("active"):
-                        self._commit_pending_hunt(run)
+                        self._commit_pending_hunt(run, result)
                         if not self._auto_fight.enabled:
                             await self.start_auto_fight()
                             run.record({"action": "start_auto_fight", "args": {}}, "Armed the deterministic combat solver for the farming fight.")
@@ -9121,7 +10370,7 @@ class Hub:
                         assessment = pack_assessment(
                             result.get("character"), group, max_total_level=explicit_limit,
                             limit_group_level=not job_spec.get("unbounded_levels") or explicit_limit is not None,
-                            include_health_risk=False)
+                            include_health_risk=False, fight_hp_percent=job_spec.get("fight_hp_percent", 100))
                         assessment["signature"] = monster_signature(group)
                         assessed.append(assessment)
                     # Search and route while healing. Readiness gates the
@@ -9140,11 +10389,16 @@ class Hub:
                         run.set_state("waiting_confirmation")
                         self._schedule_farming_recheck(account_id, delay_s=.25)
                         return
-                    if not safe and obscured_packs and not excluded_packs:
+                    candidate, hunt_reason = self._choose_hunt_pack(job_spec, result, safe)
+                    if candidate is None and obscured_packs:
+                        # A smaller unobscured group doesn't make a qualifying
+                        # obscured pack ineligible. Try uncovering that pack.
+                        unobscured_ids = {entry["entity_id"] for entry in unobscured}
                         deferred = (job_spec.get("avoid_uncover_cells") or {}).get(str(current_world.map_id), {})
                         excluded = {int(cell) for cell, until in deferred.items() if float(until) > time.time()}
                         steps = {entry["entity_id"]: step for entry in assessed
-                                 if entry.get("risk") != "high_risk" and entry.get("cell") is not None
+                                 if entry["entity_id"] not in unobscured_ids
+                                 and entry.get("risk") != "high_risk" and entry.get("cell") is not None
                                  and (step := uncover_pack_step(current_world, entry["cell"], excluded=excluded)) is not None}
                         allowed, _ = await self._filter_allowed_monster_packs([
                             {"cell": cell, "entity_id": group} for group, cell in steps.items()
@@ -9159,7 +10413,8 @@ class Hub:
                         ])
                         if pack is not None:
                             step = steps[pack["entity_id"]]
-                            self._queue_native_ui_action("uncover_monster_pack", self.click_cell(step, "move to uncover monster pack"),
+                            self._queue_native_ui_action("uncover_monster_pack",
+                                                         self.click_cell(step, "move to uncover monster pack", try_visible_insets=True),
                                                          "waiting for confirmed movement", {"character_cell": step})
                             run.record({"action": "uncover_monster_pack", "args": {"cell": step}},
                                        "Moving to an open nearby cell to uncover a monster pack.")
@@ -9170,7 +10425,6 @@ class Hub:
                             return
                     candidates = {**observed, "candidates": safe}
                     label = monster or "safe monster packs"
-                    candidate, hunt_reason = self._choose_hunt_pack(job_spec, result, safe)
                     if candidate and not candidate.get("fight_ready"):
                         job_spec["scouted_pack"] = {"map_id": result["map_id"], "entity_id": candidate["entity_id"]}
                     else:
@@ -9184,6 +10438,7 @@ class Hub:
                             and (candidate is None or not candidate.get("fight_ready"))):
                         mixed_hunt = (candidate, candidates, hunt_reason, label)
                         target_kind = job_spec["target_kind"] = "resource"
+                allowed_nodes = []
                 if target_kind == "resource":
                     resource = None if job_spec.get("mixed_mode") else (job_spec.get("resource") or requested_resource(run.goal))
                     requirements = subgoal.get("requirements") if subgoal is not None else None
@@ -9223,6 +10478,9 @@ class Hub:
                         return
                     candidate = next(iter(allowed_nodes), None)
                     candidates["candidates"] = allowed_nodes
+                    if (workflow and (job_spec.get("harvest_reentry") or (visible_nodes and not ranked.get("candidates")))
+                            and self._advance_harvest_reentry(run, job_spec, result, visible_nodes)):
+                        return
                     if candidate is None:
                         failed_steps = (job_spec.get("avoid_uncover_cells") or {}).get(str(current_world.map_id), {})
                         excluded = {int(cell) for cell, expiry in failed_steps.items() if expiry > time.time()}
@@ -9409,8 +10667,26 @@ class Hub:
                                 "reason": f"deterministic farming: {candidate.get('name') or label}"}
                     action_label = f"{candidate.get('name') or label} at cell {cell}"
                 if target_kind == "monster":
-                    execution = self.execute_agent_intent(proposal["action"], proposal["args"], proposal["reason"])
+                    execution = self.execute_agent_intent(
+                        proposal["action"], proposal["args"], proposal["reason"],
+                        **({"fight_hp_percent": job_spec["fight_hp_percent"]} if job_spec.get("fight_hp_percent", 100) < 100 else {}),
+                    )
                 else:
+                    if workflow and sys.platform == "darwin" and candidate in allowed_nodes:
+                        ordered = harvest_node_order(result, allowed_nodes)
+                        if len(ordered) > 1:
+                            modifier = job_spec.get("harvest_queue_modifier", "fn")
+                            if modifier:
+                                batch = {"map_id": result["map_id"], "sent": [], "settled": False}
+                                self._queue_native_ui_action(
+                                    "harvest_queue", self._run_harvest_queue(run, job_spec, ordered, batch, modifier),
+                                    "waiting for queued harvest results", {"harvest_queue": batch},
+                                )
+                                ids = [node["element_id"] for node in ordered]
+                                run.record({"action": "harvest_queue", "args": {"element_ids": ids}},
+                                           f"Queued route for {len(ids)} resource nodes.")
+                                run.set_state("waiting_confirmation")
+                                return
                     execution = self._dispatch_farming_harvest(run, job_spec, result["map_id"], proposal, native=bool(workflow))
                     if execution is None:
                         return
@@ -9426,6 +10702,7 @@ class Hub:
                                                 "members": candidate.get("members"), "total_level": candidate.get("total_level"),
                                                 "map_position": dict(result.get("map_position") or {}),
                                                 "flow": dict(result.get("flow") or {}),
+                                                "source_map_offset": max((event.get("offset", -1) for event in result.get("map_events") or ()), default=-1),
                                                 "previous_result_offset": max((int(event.get("offset", -1)) for event in result.get("fight_events") or ()
                                                                                if event.get("kind") == "fight_result"), default=-1)}
                 run.record(proposal, f"Farming runner selected {action_label}.")
@@ -9751,7 +11028,8 @@ class Hub:
                 active_plan_for_step = next(iter(quest_plan.get("active_quest_plans") or ()), {})
                 live_objective = preparation
             if active_guide and live_objective and state.dialog is None:
-                from .ganymede import guide_inventory_item, guide_local_post_fight_actor, guide_local_talk, guide_monster_drop
+                from .ganymede import (guide_dialogue_resume_actor, guide_inventory_item, guide_local_post_fight_actor,
+                                       guide_local_talk, guide_monster_drop)
 
                 connected_rooms = set()
                 if (state.map_id == live_objective.get("map_id") and live_objective.get("type_id") == 0
@@ -9772,6 +11050,11 @@ class Hub:
                 else:
                     local_talk = guide_local_talk(active_guide, state, live_objective, active_plan_for_step["quest"],
                                                   connected_rooms=connected_rooms)
+                if local_talk is None and (actor := guide_dialogue_resume_actor(
+                        active_guide, state, active_plan_for_step, live_objective,
+                        run.job_spec.get("quest_dialogue_history") or ())) is not None:
+                    local_talk = {"name": actor.name, "coords": [list(state.coords)],
+                                  "checked_maps": [], "objective_id": live_objective["objective_id"]}
                 if local_talk and self._advance_guide_npc_search(run, state, result, local_talk):
                     return
 
@@ -11498,6 +12781,7 @@ class Hub:
             run.set_state("error", error=str(exc))
             run.say("agent", f"I hit an error: {exc}", kind="error")
             self.bus.log("warn", "llm", f"agent goal paused: {exc}")
+            log.exception("unexpected failure advancing the active goal")
         finally:
             self._agent_goal_busy.discard(account_id)
             self._agent_llm_busy.discard(account_id)
@@ -12554,8 +13838,8 @@ class Hub:
                 })
             self._next_map_prefetch = asyncio.create_task(prefetch())
 
-    async def _chat_input_focused(self) -> bool | None:
-        from .perception.chat_focus import chat_input_focused
+    async def _chat_input_state(self) -> tuple[bool, float, float] | None:
+        from .perception.chat_focus import chat_input_state
 
         process = self._profile_processes.get(self._active_profile_id or "")
         controller = getattr(self.agent.ctl, "inner", self.agent.ctl)
@@ -12563,7 +13847,15 @@ class Hub:
             frame = await asyncio.to_thread(controller.capture_for_pid, process.pid)
         else:
             frame = await self.agent._capture_frame()
-        return chat_input_focused(frame.image)
+        detected = chat_input_state(frame.image)
+        if detected is None:
+            return None
+        focused, x, y = detected
+        return focused, x / frame.scale, y / frame.scale
+
+    async def _chat_input_focused(self) -> bool | None:
+        state = await self._chat_input_state()
+        return state[0] if state is not None else None
 
     def _chat_input_guard(self, initial: dict, scope: tuple) -> None:
         latest = self._selected_result()
@@ -12575,13 +13867,21 @@ class Hub:
             raise ValueError("departure context changed before submitting keyboard input")
 
     async def _release_chat_input(self, initial: dict, scope: tuple) -> None:
-        focused = await self._chat_input_focused()
-        self._chat_input_guard(initial, scope)
+        for attempt in range(3):
+            focused = await self._chat_input_focused()
+            self._chat_input_guard(initial, scope)
+            if focused is not None or attempt == 2:
+                break
+            await asyncio.sleep(.12)
         if focused is True:
             if not await self._execute_profile_action({"kind": "key", "key": "escape", "reason": "release chat input"}):
                 raise ValueError("could not close chat input in the active game window")
-            focused = await self._chat_input_focused()
-            self._chat_input_guard(initial, scope)
+            for _ in range(4):
+                await asyncio.sleep(.12)
+                focused = await self._chat_input_focused()
+                self._chat_input_guard(initial, scope)
+                if focused is False:
+                    return
         if focused is not False:
             raise ValueError("could not confirm chat is unfocused before sending a map key")
 
@@ -12589,36 +13889,80 @@ class Hub:
         self._require_live_native_ui()
         scope = (self._active_profile_id, self.account_manager.active_account_id)
         reason = f"autopilot to [{x}, {y}]"
-        focus_key = self.cfg.get("travel_chat_focus_key", "space")
         command = f"/travel {x},{y}"
-        focused = await self._chat_input_focused()
+        started = time.monotonic()
+        chat = await self._chat_input_state()
         self._chat_input_guard(initial, scope)
-        if focused is False:
-            if not await self._execute_profile_action({"kind": "key", "key": focus_key, "reason": reason}):
+        if chat is None:
+            raise ValueError("could not locate the visible chat input before typing /travel")
+        if not chat[0]:
+            anchor = chat
+            if not await self._execute_profile_action({"kind": "key", "key": "enter", "reason": reason}):
                 raise ValueError("autopilot requires the live profile window")
-            focused = await self._chat_input_focused()
-        if focused is not True:
+            chat = await self._chat_input_state()
+            self._chat_input_guard(initial, scope)
+            if chat is None or not chat[0]:
+                anchor = chat or anchor
+                if not await self._execute_profile_action({"kind": "click", "x": anchor[1], "y": anchor[2],
+                                                           "exact": True, "reason": reason}):
+                    raise ValueError("autopilot requires the live profile window")
+                for _ in range(4):
+                    chat = await self._chat_input_state()
+                    self._chat_input_guard(initial, scope)
+                    if chat is not None and chat[0]:
+                        break
+                    await asyncio.sleep(.08)
+        if chat is None or not chat[0]:
             raise ValueError("could not confirm chat focus before typing /travel")
+        focused_at = time.monotonic()
         inputs = ({"kind": "key", "key": "a", "modifiers": ["cmd"]},
                   {"kind": "type", "text": command},
                   {"kind": "key", "key": "enter"})
         for action in inputs:
             self._chat_input_guard(initial, scope)
             if action.get("key") == "enter":
+                focused = await self._chat_input_focused()
+                self._chat_input_guard(initial, scope)
+                if focused is not True:
+                    raise ValueError("chat focus changed before submitting /travel")
                 travel["submitted"] = True
             if not await self._execute_profile_action({**action, "reason": reason}):
                 raise ValueError("autopilot requires the live profile window")
         self.bus.log("info", "navigation", f"Sent /travel {x},{y}")
+        sent_at = time.monotonic()
+        await self._release_travel_chat(initial, scope)
+        log.info("travel input timing: %d ms to confirm focus, %d ms to submit, %d ms to check chat release",
+                 round((focused_at - started) * 1000), round((sent_at - focused_at) * 1000),
+                 round((time.monotonic() - sent_at) * 1000))
+
+    async def _release_travel_chat(self, initial: dict, scope: tuple) -> None:
+        """Close chat left focused by Enter without cancelling pending travel."""
+        current = self._selected_result()
+        if (scope != (self._active_profile_id, self.account_manager.active_account_id)
+                or current.get("map_id") is None
+                or (current.get("character") or {}).get("entity_id") != (initial.get("character") or {}).get("entity_id")
+                or (current.get("flow") or {}).get("client_port") != (initial.get("flow") or {}).get("client_port")
+                or blocking_context(current) is not None):
+            return
+        try:
+            await self._release_chat_input(current, scope)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Travel was submitted already. A transition or unreadable HUD
+            # only defers chat cleanup to the next map-key action.
+            self.bus.log("info", "navigation", f"Post-travel chat check deferred: {exc}")
 
     async def _stop_client_travel(self, account_id: int, profile: str | None, run: AgentGoalRun,
                                   pending: NativePendingAction) -> None:
-        """Take over the game's autopilot with one local walk on an explicit pause."""
+        """Cancel ongoing client movement or a harvest queue with one local walk."""
+        harvest = pending.expected.get("harvest_queue")
+
         def current() -> dict:
             result = self._selected_result()
             if (self._agent_goals.get(account_id) is not run or run.state != "paused"
                     or (profile, account_id) != (self._active_profile_id, self.account_manager.active_account_id)
                     or not self._client_travel_owns_map(pending, result)
-                    or result.get("map_id") == pending.expected.get("map_id")
+                    or (result.get("map_id") != harvest["map_id"] if harvest is not None
+                        else result.get("map_id") == pending.expected.get("map_id"))
                     or blocking_context(result) is not None):
                 return {}
             return result
@@ -12639,10 +13983,11 @@ class Hub:
             if cell is not None:
                 for neighbour in roleplay_neighbours(Grid(), cell):
                     if neighbour in walkable and neighbour not in occupied and neighbour not in reserved:
-                        await self.click_cell(neighbour, "take over from autopilot", clear_player=False)
+                        reason = "cancel queued harvests" if harvest is not None else "take over from autopilot"
+                        await self.click_cell(neighbour, reason, clear_player=False)
                         return
         except (OSError, RuntimeError, ValueError) as exc:
-            self.bus.log("warn", "navigation", f"Could not cancel client autopilot: {exc}")
+            self.bus.log("warn", "navigation", f"Could not cancel the client action queue: {exc}")
 
     async def _take_npc_crossing(self, initial: dict, transition: dict) -> None:
         profile = self._active_profile_id
@@ -12780,7 +14125,8 @@ class Hub:
                     aim["inset"] = (-0.65 if away < 0 else 0.65, 0.0)
                 elif distance := abs(exit_dx) + abs(exit_dy):
                     aim["inset"] = (0.8 * exit_dx / distance, 0.8 * exit_dy / distance)
-                await self.click_cell(waypoint, "follow the surveyed portal corridor", clear_player=False, **aim)
+                await self.click_cell(waypoint, "follow the surveyed portal corridor",
+                                      clear_player=False, try_visible_insets=True, **aim)
                 deadline = time.monotonic() + 4
                 while time.monotonic() < deadline:
                     observed = current_cell()
@@ -12805,51 +14151,63 @@ class Hub:
         await self.use_interactive(element_id, cell, transition_target=True,
                                    transition_skill_id=skill, **({"native": True} if native else {}))
 
+    def _client_travel_destination(self, route: dict, result: dict) -> tuple[int, int, int] | None:
+        minimum = int(getattr(self, "cfg", {}).get("autotravel_min_hops", 8))
+        profile = getattr(self, "_active_profile_id", None)
+        port = (result.get("flow") or {}).get("client_port")
+        cooldown = getattr(self, "_client_travel_cooldowns", {}).get(profile)
+        if (not route.get("found") or minimum < 2 or profile is None or port is None
+                or (result.get("character") or {}).get("entity_id") is None or blocking_context(result)
+                or (cooldown and cooldown[0] == port and cooldown[1] > time.monotonic())):
+            return None
+        return autotravel_destination(route, self._map_assets, self._world_routes, minimum, snapshot=result)
+
     def start_world_navigation(self, target_map_id: int, target_zone_id: int | None = None, *, native: bool = False) -> dict[str, Any]:
-        """Start a verified graph leg or a continuous outdoor autopilot segment."""
+        """Use client travel for a long outdoor trip, with the graph as fallback."""
         result = self._selected_result()
         if not isinstance(result, dict) or not result:
             raise ValueError("no decoded protocol state; start a network scan first")
         route = self.world_route_payload(int(target_map_id)) if target_zone_id is None else self.world_route_payload(int(target_map_id), target_zone_id=target_zone_id)
+        access = route_access_requirements(route, result, plan_quests=True)
+        if access is not None and access[1]:
+            names = ", ".join(self._game_data.quest_info(quest_id).get("name") or str(quest_id)
+                              for quest_id in sorted(access[1]))
+            raise ValueError(f"the mapped route requires completing {names}")
         if native or not self._managed_socket_ready():
             execution = route.get("execution") or {}
             if route.get("retry_at") is not None:
                 raise RouteTemporarilyObscured(route["retry_at"])
+            expectation = {"target_map_id": int(target_map_id), "source_map_id": int(result["map_id"])}
+            if target_zone_id is not None:
+                expectation["target_zone_id"] = int(target_zone_id)
+            destination = self._client_travel_destination(route, result)
+            if destination is not None:
+                arrival, x, y = destination
+                travel = {"coords": [x, y], "submitted": False}
+                expectation.update(map_id=arrival, client_travel=travel)
+                return self._queue_native_ui_action("navigate_to_map", self._start_client_travel(result, x, y, travel),
+                    f"waiting for autopilot arrival at [{x}, {y}]", expectation)
             if not route.get("found") or not execution.get("ready"):
                 raise ValueError(str(execution.get("reason") or route.get("reason") or "route is not executable"))
             change = execution.get("map_change") or {}
             if change.get("expected_map_id") is None:
                 raise ValueError("route has no expected destination map")
             expected_map_id = int(change["expected_map_id"])
+            expectation["map_id"] = expected_map_id
             direction = str(change.get("direction") or "")
-            expectation = {"map_id": expected_map_id, "target_map_id": int(target_map_id),
-                           "source_map_id": int(result["map_id"])}
-            if target_zone_id is not None:
-                expectation["target_zone_id"] = int(target_zone_id)
-            port = (result.get("flow") or {}).get("client_port")
-            minimum = int(getattr(self, "cfg", {}).get("autotravel_min_hops", 8))
-            profile = getattr(self, "_active_profile_id", None)
-            cooldown = getattr(self, "_client_travel_cooldowns", {}).get(profile)
-            cooled_down = cooldown is None or cooldown[0] != port or cooldown[1] <= time.monotonic()
-            if (minimum >= 2 and profile is not None
-                    and port is not None and (result.get("character") or {}).get("entity_id") is not None
-                    and blocking_context(result) is None and cooled_down):
-                destination = autotravel_destination(route, self._map_assets, self._world_routes, minimum)
-                if destination is not None:
-                    arrival, x, y = destination
-                    travel = {"coords": [x, y], "submitted": False}
-                    expectation.update(map_id=arrival, client_travel=travel)
-                    return self._queue_native_ui_action("navigate_to_map", self._start_client_travel(result, x, y, travel),
-                        f"waiting for autopilot arrival at [{x}, {y}]", expectation)
-            first = route["steps"][0]
-            edge = ":".join(str(first[key]) for key in ("from_map_id", "to_map_id", "cell_id", "id"))
+            steps = route.get("steps") or ()
+            edge = (":".join(str(steps[0][key]) for key in ("from_map_id", "to_map_id", "cell_id", "id"))
+                    if steps else None)
             if execution.get("kind") == "map_key" and direction:
                 expectation["map_key_direction"] = direction
-                expectation["map_key_edge"] = edge
+                if edge is not None:
+                    expectation["map_key_edge"] = edge
                 return self._queue_native_ui_action(
                     "navigate_to_map", self._move_world_map_key(direction, expected_map_id),
                     f"waiting for map {expected_map_id} after {direction} map move",
                     expectation)
+            if edge is None:
+                raise ValueError("the click transition has no verified graph edge")
             expectation["click_transition"] = edge
             if execution.get("kind") == "transition_npc":
                 transition = execution["transition"]
@@ -12883,7 +14241,8 @@ class Hub:
             if not cells:
                 raise ValueError("route has no native transition cell")
             return self._queue_native_ui_action(
-                "navigate_to_map", self.click_cell(int(cells[-1]), f"navigate toward map {target_map_id}"),
+                "navigate_to_map", self.click_cell(int(cells[-1]), f"navigate toward map {target_map_id}",
+                                                   try_visible_insets=True),
                 f"waiting for map {expected_map_id} before continuing the route",
                 expectation)
         started = self._navigation_executor.start(WorldState.from_scan(result), route, self.managed_transport)
@@ -13522,7 +14881,8 @@ class Hub:
             payload["execution"] = self.execute_agent_intent(step.intent.action, step.intent.args, step.intent.reason)
         return payload
 
-    def execute_agent_intent(self, action: str, args: dict[str, Any], reason: str = "", *, native: bool = False) -> dict[str, Any]:
+    def execute_agent_intent(self, action: str, args: dict[str, Any], reason: str = "", *,
+                             native: bool = False, fight_hp_percent: int = 100) -> dict[str, Any]:
         """Validate and send one LLM-facing action against fresh protocol state.
 
         On native macOS the same validated intents are carried out through one
@@ -13691,7 +15051,7 @@ class Hub:
             return {"accepted": True, "action": proposal.action, "sent": True,
                     "confirmation": "waiting for movement then interactive lifecycle event", "execution": execution}
         if proposal.action == "attack_monster_group":
-            ready, reason = self._attack_executor.fight_readiness(state)
+            ready, reason = self._attack_executor.fight_readiness(state, fight_hp_percent=fight_hp_percent)
             if not ready:
                 raise ValueError(reason)
             if not self._managed_socket_ready():
@@ -13709,7 +15069,8 @@ class Hub:
                     queued["auto_fight"] = "will arm after the live fight-start packet"
                     self.bus.log("info", "combat", "agent engagement accepted; auto-fight will arm after fight start")
                 return queued
-            self._attack_executor.attack(state, int(proposal.args["entity_id"]), self.managed_transport)
+            self._attack_executor.attack(state, int(proposal.args["entity_id"]), self.managed_transport,
+                                         fight_hp_percent=fight_hp_percent)
             self._send_transport_status()
             return {"accepted": True, "action": proposal.action, "sent": True,
                     "confirmation": "waiting for live fight-start state"}
@@ -13728,14 +15089,17 @@ class Hub:
             return {"accepted": True, "action": proposal.action, "sent": True,
                     "confirmation": "waiting for a live inventory quantity/removal update"}
         if proposal.action == "equip_inventory_item":
+            uid, position = int(proposal.args["object_uid"]), int(proposal.args["position"])
+            if any(item.get("uid") == uid and item.get("position") == position
+                   for item in state.inventory.get("objects", ())):
+                return {"accepted": True, "action": proposal.action, "sent": False,
+                        "state": "already_equipped", "object_uid": uid, "position": position}
             if not self._managed_socket_ready():
-                uid, position = int(proposal.args["object_uid"]), int(proposal.args["position"])
                 return self._queue_native_ui_action(
                     "equip_inventory_item", self._equip_live_inventory_item(uid, position),
                     "waiting for the live equipment position update",
                     {"equipped_uid": uid, "equipped_position": position})
-            self._inventory_executor.equip(state, int(proposal.args["object_uid"]), int(proposal.args["position"]),
-                                           self.managed_transport)
+            self._inventory_executor.equip(state, uid, position, self.managed_transport)
             self._send_transport_status()
             return {"accepted": True, "action": proposal.action, "sent": True,
                     "confirmation": "waiting for the item's live equipment position update"}
@@ -13772,11 +15136,25 @@ class Hub:
                 "intent": {"kind": game_intent.kind, "payload": game_intent.payload}}
 
     def _send_network(self) -> None:
-        # Checkpoint on each publication.  This is deliberately cheap (plain
-        # JSON, no image frames) and means Ctrl-C, Vite reloads and backend
-        # edits all retain the currently decoded fight/world timeline.
+        # Combat observes every packet and wakes the next action separately.
+        # Let that task run before serializing the same large dashboard state
+        # again for status changes that arrive within one display interval.
+        fight = (self._selected_result().get("fight") or {})
+        handle = getattr(self, "_combat_network_publish", None)
+        if fight.get("active") and self.loop is not None and self.loop.is_running():
+            if handle is None:
+                self._combat_network_publish = self.loop.call_later(.2, self._flush_network)
+            return
+        if handle is not None:
+            handle.cancel()
+        self._flush_network()
+
+    def _flush_network(self) -> None:
+        self._combat_network_publish = None
         perf_start = time.monotonic()
-        self._save_live_network_state()
+        if perf_start - getattr(self, "_last_network_checkpoint", float("-inf")) >= 1:
+            self._save_live_network_state()
+            self._last_network_checkpoint = perf_start
         perf_checkpoint = time.monotonic()
         progress = self.quest_progress_payload()
         perf_quest = time.monotonic()
@@ -13905,15 +15283,18 @@ class Hub:
     async def _act_on_live_inventory_item(self, uid: int, operation: str, position: int | None = None) -> None:
         """Find a live bag object, verify its tooltip, and select its UI action."""
         from .textnorm import norm
+        from .world.equipment_review import NATIVE_EQUIP_SLOTS
         from .world.inventory_cleanup import inventory_search_anchor, inventory_hover_matches
 
         if operation not in {"equip", "use"}:
             raise ValueError("unknown inventory operation")
-        if operation == "equip" and position not in {0, 1, 3, 5, 6, 7, 15}:
+        if operation == "equip" and position not in NATIVE_EQUIP_SLOTS:
             raise ValueError("native equipment selection needs an unambiguous slot")
         profile = self._active_profile_id
         account = self.account_manager.active_account_id
         initial = self._selected_result()
+        flow = (initial.get("flow") or {}).get("client_port")
+        map_id = initial.get("map_id")
         character_id = (initial.get("character") or {}).get("entity_id")
         objects = (initial.get("inventory") or {}).get("objects") or []
         item = next((x for x in objects if x.get("uid") == uid and x.get("position") == 63), None)
@@ -13931,6 +15312,7 @@ class Hub:
             live = self._selected_result()
             if (self._active_profile_id != profile or self.account_manager.active_account_id != account
                     or (live.get("character") or {}).get("entity_id") != character_id
+                    or (live.get("flow") or {}).get("client_port") != flow or live.get("map_id") != map_id
                     or (live.get("fight") or {}).get("active") or live.get("dialog") or live.get("craft")
                     or not any(x.get("uid") == uid and x.get("gid") == gid and x.get("position") == 63
                                for x in (live.get("inventory") or {}).get("objects", ()))):
@@ -14016,15 +15398,16 @@ class Hub:
                     and inventory_panel_visible([{"text": line.text, "box": line.box} for line in lines])):
                 await self._execute_profile_action({"kind": "key", "key": "i", "reason": "close confirmed inventory after item use"})
             return
-        # Check the exact UID on the next live inventory update; do not assume
-        # the click succeeded. Closing an inventory we opened leaves the game
-        # ready for the next map action.
-        if opened and operation == "equip":
-            await asyncio.sleep(.4)
-            if self._active_profile_id == profile and self.account_manager.active_account_id == account:
-                close = {"kind": "key", "key": "i", "reason": "close inventory after equipment"}
-                if not await self._execute_profile_action(close):
-                    await self.agent.executor.execute(close)
+        # Release the inventory panel before any follow-up world input. The
+        # action remains pending until the server confirms the exact UID/slot.
+        close = {"kind": "key", "key": "i", "reason": "close inventory after equipment"}
+        latest = self._selected_result()
+        if (self._active_profile_id == profile and self.account_manager.active_account_id == account
+                and (latest.get("character") or {}).get("entity_id") == character_id
+                and (latest.get("flow") or {}).get("client_port") == flow
+                and latest.get("map_id") == map_id and not blocking_context(latest)):
+            if not await self._execute_profile_action(close):
+                await self.agent.executor.execute(close)
 
     async def _finish_inventory_use_ui(self, profile: str | None, account: int, item_name: str,
                                        before_lines: list, opened_inventory: bool) -> None:
@@ -14318,6 +15701,10 @@ class Hub:
                 if account_id is not None and self.account_manager.active_account_id != account_id:
                     raise ValueError("selected account changed before attack retry")
                 self._require_live_native_ui()
+                if run is not None and self._attack_click_only_walked(pending, self._selected_result()):
+                    self._schedule_failure_screenshot("attack_monster_group", "attack click only walked to the pack cell",
+                                                      profile_id=profile_id, expected=pending.expected)
+                    raise MonsterPackUnavailable("the click only walked to the pack cell; checking another pack")
                 if attempt == 2:
                     try:
                         tailer = getattr(self, "_capture_tailer", None)
@@ -14593,6 +15980,13 @@ class Hub:
         live = self._selected_result()
         if recovery["scope"] != self._failure_review_scope(live):
             return False
+        if self._farming_owns_unexpected_choices(run):
+            # The farm planner owns pack and resource selection after the
+            # blocker is resolved. An OCR review can inform the replan.
+            return False
+        if (proposal and proposal.get("action") == "choose_dialogue_reply"
+                and run.job_kind in {"questing", "supervisor"}):
+            return False
         visit = self._bound_quest_npc(run, live)
         visit_npc_id = visit["npc_id"] if visit else None
         expected = recovery["evidence"].get("expected_effect") or {}
@@ -14609,7 +16003,12 @@ class Hub:
                 and alternative_goal_action(proposal, recovery["evidence"]["failed_action"], blocking_context(live),
                                             visit_npc_id=visit_npc_id,
                                             reply_dispatch_failed=recovery["evidence"].get("reply_dispatch_failed", False))):
-            execution = self.execute_agent_intent(proposal["action"], proposal["args"], "OCR recovery review", native=True)
+            try:
+                execution = self.execute_agent_intent(proposal["action"], proposal["args"], "OCR recovery review", native=True)
+            except InteractiveSkillUnavailable:
+                # The last enabled skill can disappear between review and
+                # dispatch. Take a fresh planner pass on the current map.
+                return False
             if execution.get("sent"):
                 if proposal["action"] == "talk_to_npc":
                     attempts = run.job_spec.get("quest_fallback_npcs") or {}
@@ -14670,7 +16069,8 @@ class Hub:
                              "label": option.get("text")}
                             for option in ((dialog or {}).get("current") or {}).get("options") or ()
                             if type(option.get("reply_id")) is int]
-        elif blocker is None and not engagement_failed and not planning_failed and not preparing_recipe:
+        elif (blocker is None and not engagement_failed and not planning_failed and not preparing_recipe
+              and not self._farming_owns_unexpected_choices(run)):
             expected = pending.expected if pending else {}
             harvest_item_id = expected.get("harvest_item_id") or expected.get("recovery_harvest_item_id")
             if type(harvest_item_id) is int:
@@ -14685,11 +16085,18 @@ class Hub:
                                  "label": npc["name"], "npc_id": npc["npc_id"]}
                                 for npc in live_npcs if npc["name"] and npc["entity_id"] not in excluded]
                 if visit is None:
-                    alternatives += [{"action": "use_interactive", "args": {"element_id": item["id"]},
-                                      "label": item.get("name") or item.get("resource_name"), "cell": item.get("cell")}
-                                     for item in result.get("interactives") or ()
-                                     if (item.get("name") or item.get("resource_name")) and type(item.get("id")) is int
-                                     and item.get("available") is not False and item.get("cell") is not None]
+                    tools = WorldToolRegistry(state)
+                    for item in result.get("interactives") or ():
+                        label = item.get("name") or item.get("resource_name")
+                        if not label or type(item.get("id")) is not int or item.get("cell") is None:
+                            continue
+                        args = {"element_id": item["id"]}
+                        try:
+                            tools.validate(WorldIntent("use_interactive", args, "live recovery candidate"))
+                        except InteractiveSkillUnavailable:
+                            continue
+                        alternatives.append({"action": "use_interactive", "args": args,
+                                             "label": label, "cell": item["cell"]})
         alternatives = [item for item in alternatives if alternative_goal_action(
             item, failed_action, blocker, visit_npc_id=visit["npc_id"] if visit else None,
             reply_dispatch_failed=reply_dispatch_failed)][:40]
@@ -14740,6 +16147,17 @@ class Hub:
         """Attach the same incident review to every automatic goal error transition."""
         account = run.account_id
         profile = self._active_profile_id
+        workflow = run.job_spec.get("workflow") or {}
+        index, steps = workflow.get("current_index", 0), workflow.get("steps") or ()
+        if 0 <= index < len(steps) and steps[index].get("type") in {"forgemage", "forgemage_train"}:
+            # This step owns its UI and its one-rune budget. Recovery can
+            # reconcile a pending receipt but cannot propose a different action.
+            return
+        if run.job_spec.get("profession_goal") or run.job_spec.get("then_professions"):
+            # A failed scheduled recipe/harvest must keep its recorded target.
+            # Never let a quest proposal turn a missing workshop receipt into
+            # an unrelated interaction at a different station.
+            return
         if (self.loop is None or self._agent_goals.get(account) is not run
                 or account != self.account_manager.active_account_id or "kill switch" in reason.casefold()
                 or (run.job_spec.get("guide_queue_hold") or {}).get("reason") == reason):
@@ -14784,7 +16202,11 @@ class Hub:
             try:
                 if not current():
                     return
-                actions = {"replan"} if self._can_review_replan(snapshot) else set()
+                # This review may explain why a quest reply failed, but the
+                # dialogue owner must evaluate any replacement reply itself.
+                owns_dialogue = (blocking_context(snapshot) == "dialogue"
+                                 and run.job_kind in {"questing", "supervisor"})
+                actions = {"replan"} if not owns_dialogue and self._can_review_replan(snapshot) else set()
                 review = await self._review_live_goal_failure(run, reason, snapshot, actions=actions)
                 if not current():
                     return
@@ -14872,7 +16294,7 @@ class Hub:
         self.broadcast("agent.goal.status", self.agent_goal_payload(account_id))
 
         async def recover():
-            from .world.ui_observation import (action_rejected_notice, escape_dismissible_overlay,
+            from .world.ui_observation import (action_rejected_notice, clear_roleplay_hud, escape_dismissible_overlay,
                                                fight_inactivity_confirmation, fight_inactivity_title,
                                                initial_document_evidence, inventory_panel_visible, returned_to_baseline)
 
@@ -14984,6 +16406,10 @@ class Hub:
                 if not same_context(snapshot):
                     replan("The live game state changed. Replanning the unconfirmed action.")
                     return
+                if (pending.action == "navigate_to_map" and pending.expected.get("map_key_direction")
+                        and not pending.retries and error and "could not confirm chat is unfocused" in error
+                        and await retry_world_action(after_escape=False)):
+                    return
                 self.bus.log("warn", "diagnostics", reason)
                 if getattr(self, "_debug_dump_dir", None) is not None:
                     try:
@@ -15065,11 +16491,11 @@ class Hub:
                     replan("The live game state changed during OCR. Replanning.")
                     return
                 if blocker is None and frame is not None:
-                    notice = await self._release_notice_confirmation(frame, lines or [])
+                    notice = await self._visible_information_confirmation(frame, lines or [])
                     if notice is not None and valid() and same_context(self._selected_result()):
-                        await self.click_point(*notice, "acknowledge the visible release announcement")
-                        await record("release_notice_dismissed")
-                        replan("Dismissed the release announcement that blocked the action.")
+                        await self.click_point(*notice, "acknowledge the visible information popup")
+                        await record("information_popup_dismissed")
+                        replan("Dismissed the information popup that blocked the action.")
                         return
                 if (blocker is None and overlay is None and inventory_panel_visible(lines or [])
                         and await self._execute_profile_action({"kind": "key", "key": "i", "reason": "close OCR-confirmed inventory blocking a world action"})):
@@ -15089,7 +16515,9 @@ class Hub:
                 click_edge = pending.expected.get("click_transition")
                 unavailable_click = error is not None and (
                     "transition position or sprite mesh is missing" in error
-                    or "the live travel menu has no verified entry for this route" in error)
+                    or "the live travel menu has no verified entry for this route" in error
+                    or (pending.expected.get("surveyed_portal_corridor")
+                        and error.startswith("the game did not confirm corridor cell ")))
                 if (direction or click_edge) and pending.action == "navigate_to_map" and blocker is None and overlay is None:
                     character = (current.get("character") or {}).get("entity_id")
                     moved = any(event.get("kind") == "movement" and event.get("actor_id") == character
@@ -15111,11 +16539,24 @@ class Hub:
                                 replan("The verified exit did not change maps. Taking another mapped route to the same destination.")
                                 await record("map_transition_detour", edge=edge, map_id=target)
                                 return
+                            if self._farming_owns_unexpected_choices(run) and self._avoid_farming_transition(run, pending.expected):
+                                replan("The verified exit did not confirm. Scouting another reachable farming map.")
+                                await record("farming_transition_deferred", edge=edge, map_id=target)
+                                return
                             run.job_spec["blocked_click_transitions"] = excluded
                 if (pending.action == "attack_monster_group" and blocker is None and overlay is None
                         and frame is not None and action_rejected_notice(lines or [], frame.image.shape[1] / frame.scale)
                         and self._retry_unstarted_hunt(account_id, profile_id, run, pending, defer_seconds=120)):
                     await record("attack_rejected_notice", group_id=pending.expected.get("group_id"))
+                    return
+                position = current.get("map_position") or {}
+                coords = position.get("x"), position.get("y")
+                if (pending.action == "attack_monster_group" and pending.retries >= 2
+                        and blocker is None and clear_world(lines) and all(type(value) is int for value in coords)
+                        and clear_roleplay_hud(lines, frame.image.shape[1] / frame.scale,
+                                              frame.image.shape[0] / frame.scale, coords)
+                        and self._retry_unstarted_hunt(account_id, profile_id, run, pending, defer_seconds=120)):
+                    await record("deferred_pack_on_clear_map", group_id=pending.expected.get("group_id"))
                     return
                 door = pending.expected.get("transition_element_id")
                 target_cell = pending.expected.get("transition_cell")
@@ -15358,7 +16799,7 @@ class Hub:
         return True
 
     def _recover_unconfirmed_fight_move(self, pending: NativePendingAction) -> bool:
-        """Replan once with no movement after an unacknowledged live turn move."""
+        """Recover from a missed click without spending the fighter's PM."""
         auto = self._auto_fight
         if pending.action not in {"fight_move", "fight_kite"} or not auto.enabled or auto.session is None:
             return False
@@ -15369,15 +16810,34 @@ class Hub:
         actor_id = pending.expected.get("actor_id")
         if (not fight.get("active") or fight.get("phase") != "turn" or actor_id is None
                 or fight.get("actor_id") != actor_id or fight.get("turn") != pending.before.get("fight_turn")
+                or (fight.get("turn"), actor_id) != auto.turn_token
+                or pending.before.get("client_port") is None
+                or (result.get("flow") or {}).get("client_port") != pending.before["client_port"]
                 or self._network_status.get("state") != "listening"):
             return False
-        # A click may have missed or movement may have been prevented. Do not
-        # infer which; abandon walking for this turn and solve from fresh state.
-        auto.session.pm_spent = max(auto.session.pm_spent, int(auto.session.turn_start_pm or 0), 999)
-        auto.session.last_action_was_move = True
-        auto.status, auto.detail = "acting", "movement unconfirmed; replanning without movement this turn"
+        destination = pending.expected.get("cell")
+        previous_cell = (pending.before.get("fighter_cells") or {}).get(str(actor_id))
+        current = next((f for f in fight.get("fighters", ()) if f.get("id") == actor_id), {})
+        baseline = pending.before.get("movement_request_offset")
+        if (pending.dispatch_finished_at is not None and baseline is not None
+                and baseline == result.get("movement_request_offset")
+                and previous_cell is not None and current.get("cell") == previous_cell
+                and "pm_spent" in pending.before and destination is not None):
+            auto.session.pm_spent = pending.before["pm_spent"]
+            auto.session.last_action_was_move = pending.before["last_action_was_move"]
+            auto.missed_moves.add(destination)
+            status = "not_submitted"
+            auto.detail = f"The client did not submit movement to cell {destination}. Replanning with remaining MP."
+        else:
+            # A request without an exact acknowledgement can still spend
+            # points (for example a shortened move). Do not refund it.
+            auto.session.pm_spent = max(auto.session.pm_spent, int(auto.session.turn_start_pm or 0), 999)
+            auto.session.last_action_was_move = True
+            status = "unconfirmed"
+            auto.detail = "Movement unconfirmed. Replanning without movement this turn."
+        auto.status = "acting"
         self._combat_debug.record("movement_recovery", {"actor_id": actor_id, "turn": fight.get("turn"),
-                                                          "destination": pending.expected.get("cell")})
+                                                         "destination": destination, "status": status})
         self.bus.log("warning", "combat", auto.detail)
         self._schedule_auto_fight()
         self._send_network()
@@ -15403,9 +16863,11 @@ class Hub:
         if pending.dispatch_task is not None and not pending.dispatch_task.done():
             return False
         run = self._agent_goals.get(account_id)
-        if run is None or run.state != "waiting_confirmation" or self._network_status.get("state") != "listening":
+        if (run is None or run.state not in {"running", "waiting_confirmation"}
+                or account_id != self.account_manager.active_account_id
+                or self._network_status.get("state") != "listening"):
             return False
-        job = run.job_spec.get("quest_subgoal") or (run.job_spec if run.job_kind == "farming" else None)
+        job = self._farming_action_job(run)
         map_id = pending.before.get("map_id")
         cell = pending.expected.get("character_cell")
         if job is None or map_id is None or not isinstance(cell, int):
@@ -15413,6 +16875,7 @@ class Hub:
         job.setdefault("avoid_uncover_cells", {}).setdefault(str(map_id), {})[str(cell)] = time.time() + 120
         self._schedule_failure_screenshot(pending.action, "uncover movement was not confirmed",
                                           profile_id=self._active_profile_id, expected=pending.expected)
+        run.set_state("waiting_confirmation")
         run.say("system", f"Movement to cell {cell} did not confirm. Checking for another approach or target.", kind="status")
         self._agent_goal_store.save(run)
         self.broadcast("agent.goal.status", self.agent_goal_payload(account_id))
@@ -15454,6 +16917,134 @@ class Hub:
         self.broadcast("agent.goal.status", self.agent_goal_payload(account_id))
         self.loop.call_soon(lambda: self.loop.create_task(self._advance_agent_goal(account_id)))
         return True
+
+    def _advance_harvest_reentry(self, run, job, result, nodes):
+        map_id = result["map_id"]
+        detour = job.get("harvest_reentry")
+        if detour and detour["returning"] and map_id == detour["map_id"]:
+            job.pop("harvest_reentry")
+            job.pop("harvest_queue_modifier", None)
+            return False
+        if detour is None:
+            if time.time() < float((job.get("harvest_reentry_attempts") or {}).get(str(map_id), 0)):
+                return False
+            terrain = result.get("terrain") or {}
+            floors = terrain.get("movement_floors")
+            if not isinstance(floors, list) or len(set(floors)) < 2:
+                return False
+            geometry = {**result, "world": {}}
+            local = roleplay_distances(geometry)[0]
+            if not local:
+                return False
+            exits = self._world_routes.outgoing(map_id)
+            walkable = set(terrain.get("walkable_cells") or ())
+            inaccessible = [edge for edge in exits if edge.cell_id in walkable and edge.cell_id not in local
+                            and edge.direction in WORLD_GRAPH_DIRECTION_TO_MAP_MOVE and edge.skill_id <= 0]
+            blocked = {(edge.from_map_id, edge.to_map_id, edge.cell_id, edge.id) for edge in inaccessible}
+            choices = []
+            cell = result["character"]["cell"]
+            source_zone = self._world_graph_zone(map_id, cell)
+            for entry in inaccessible:
+                reverse = [edge for edge in self._world_routes.outgoing(entry.to_map_id)
+                           if edge.to_map_id == map_id and edge.direction == (entry.direction + 4) % 8
+                           and edge.skill_id <= 0 and not edge.criterion]
+                if not reverse:
+                    continue
+                arrival = {**geometry, "character": {**result["character"], "cell": entry.cell_id}}
+                reachable = rank_harvest_candidates(arrival, nodes)["candidates"]
+                if not reachable:
+                    continue
+                try:
+                    route = self._world_routes.route(map_id, entry.to_map_id, source_zone, reverse[0].from_zone_id,
+                                                     excluded=frozenset(blocked))
+                except ValueError:
+                    continue
+                if route_is_ungated(route):
+                    choices.append((route["hops"], -len(reachable), reachable[0]["path_cost"], entry.to_map_id))
+            if not choices:
+                return False
+            _, _, _, via = min(choices)
+            until = time.time() + 180
+            run.job_spec.setdefault("blocked_click_transitions", {}).update(
+                {":".join(map(str, edge)): until for edge in blocked})
+            job.setdefault("harvest_reentry_attempts", {})[str(map_id)] = until
+            detour = job["harvest_reentry"] = {"map_id": map_id, "via": via, "returning": False}
+        if map_id == detour["via"]:
+            detour["returning"] = True
+        destination = detour["map_id"] if detour["returning"] else detour["via"]
+        reason = "approaching resource nodes from a reachable map level"
+        outcome = self.execute_agent_intent("navigate_to_map", {"map_id": destination}, reason, native=True)
+        run.record({"action": "navigate_to_map", "args": {"map_id": destination}, "reason": reason},
+                   f"Re-entering the gathering map via {detour['via']} to reach the resource level.")
+        if outcome.get("sent") or outcome.get("ready"):
+            run.set_state("waiting_confirmation")
+        return True
+
+    async def _run_harvest_queue(self, run, job, nodes, batch, modifier):
+        initial = self._selected_result()
+        actor_id = (initial.get("character") or {}).get("entity_id")
+        flow = (initial.get("flow") or {}).get("client_port")
+        profile = self._active_profile_id
+
+        def current():
+            result = self._selected_result()
+            if (self._agent_goals.get(run.account_id) is not run
+                    or run.state not in {"running", "waiting_confirmation"}
+                    or (profile, run.account_id) != (self._active_profile_id, self.account_manager.active_account_id)
+                    or result.get("map_id") != batch["map_id"]
+                    or (result.get("character") or {}).get("entity_id") != actor_id
+                    or (result.get("flow") or {}).get("client_port") != flow
+                    or blocking_context(result)):
+                return None
+            return result
+
+        baseline = max((event.get("offset", -1) for event in initial.get("map_events") or ()), default=-1)
+        for node in nodes:
+            if not current():
+                break
+            element = node["element_id"]
+            try:
+                await self.use_interactive(element, node["cell"], native=True, harvest=True, queue_modifier=modifier)
+            except (HarvestNodeUnavailable, OutsideAllowedArea) as exc:
+                self._defer_harvest_node(run, job, batch["map_id"], element)
+                self._record_harvest_failure(run, batch["map_id"], element, str(exc), stage="queue validation")
+                continue
+            batch["sent"].append(element)
+        sent = set(batch["sent"])
+        started = set()
+        finished = set()
+        progress = baseline
+        deadline = time.monotonic() + 10
+        while sent - finished and (result := current()) is not None:
+            for event in result.get("map_events") or ():
+                offset, element, kind = event.get("offset", -1), event.get("element_id"), event.get("kind")
+                if offset <= baseline:
+                    continue
+                own = actor_id is not None and event.get("actor_id") == actor_id
+                if kind == "interactive_used" and own and element in sent:
+                    started.add(element)
+                elif kind == "interactive_ended" and element in started:
+                    finished.add(element)
+                elif kind != "movement" or not own:
+                    continue
+                if offset > progress:
+                    progress = offset
+                    deadline = time.monotonic() + 10
+            if sent <= finished or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(.2)
+        if sent - finished and current() is not None:
+            # Missing lifecycle events can also be a depleted/moved node.
+            # Replan from live stock and don't repeatedly stack the same clicks.
+            job["harvest_queue_modifier"] = "shift" if modifier == "fn" else None
+            self._schedule_failure_screenshot("harvest_queue", "queued nodes did not all report completion",
+                                              profile_id=profile,
+                                              expected={"sent": sorted(sent), "finished": sorted(finished)})
+        if self._agent_goals.get(run.account_id) is run:
+            self.bus.log("info", "agent", f"Harvest queue ({modifier}) · clicks {len(sent)}, confirmed nodes {len(finished)}")
+            run.say("system", f"Queued harvests confirmed: {len(finished)}/{len(sent)}.", kind="status")
+            self._agent_goal_store.save(run)
+        batch["settled"] = True
 
     def _dispatch_farming_harvest(self, run: AgentGoalRun, job: dict, map_id: int, proposal: dict,
                                   *, native: bool) -> dict | None:
@@ -15639,9 +17230,49 @@ class Hub:
             pending.started_at = time.monotonic()
 
     @staticmethod
+    def _native_cast_receipt(pending: NativePendingAction, payload: dict[str, Any],
+                             fresh_events: list[dict[str, Any]]) -> dict[str, Any] | None:
+        expected, before = pending.expected, pending.before
+        source, spell_id = expected.get("source_id"), expected.get("cast_spell_id")
+        cell, baseline = expected.get("cast_cell"), before.get("cast_request_offset")
+        # A 3.8 trigger without a cast number only proves a UI cast when
+        # the matching outbound request was actually sent.
+        submitted = baseline is not None and any(
+            request.get("spell_id") == spell_id and request.get("cell") == cell
+            and int(request.get("offset", -1)) > baseline
+            for request in payload.get("fight_cast_requests") or ()
+        )
+        cast = next((event for event in fresh_events
+                     if event.get("spell_id") == spell_id
+                     and (source is None or event.get("source_id") == source)
+                     and (cell is None or event.get("destination_cell") in (None, cell))
+                     and (event.get("kind") == "spell_cast"
+                          or (submitted and event.get("kind") == "spell_effect_trigger"
+                              and event.get("destination_cell") == cell))), None)
+        if not any(event.get("kind") == "sequence_end" and event.get("sequence_type") in (None, 0)
+                   and (source is None or event.get("author_id") == source)
+                   and (spell_id is None or (cast is not None and event["offset"] > cast["offset"]))
+                   for event in fresh_events):
+            return None
+        return cast if cast is not None else {}
+
+    @staticmethod
+    def _record_native_cast_receipt(pending: NativePendingAction, payload: dict[str, Any]) -> None:
+        if pending.confirm_cast is None:
+            return
+        baseline = pending.before.get("fight_last_offset", -1)
+        events = [event for event in payload.get("fight_events") or ()
+                  if event.get("offset", -1) > baseline]
+        receipt = Hub._native_cast_receipt(pending, payload, events)
+        if receipt is not None:
+            pending.confirm_cast(receipt)
+
+    @staticmethod
     def _native_pending_evidence(pending: NativePendingAction, payload: dict[str, Any], state: WorldState) -> bool:
         """Check game confirmation independently of the dispatch task's lifetime."""
         expected, before = pending.expected, pending.before
+        if (queue := expected.get("harvest_queue")) is not None:
+            return queue["settled"]
         if expected.get("client_travel"):
             return (state.map_id == expected["map_id"]
                     and Hub._client_travel_map_offset(pending, payload) > before.get("map_last_offset", -1))
@@ -15711,28 +17342,7 @@ class Hub:
             live = state.actors.get(int(actor)) if actor is not None else None
             exact_fight_confirmation = live is not None and destination is not None and live.cell == int(destination)
         elif action_kind == "cast":
-            source, spell_id = expected.get("source_id"), expected.get("cast_spell_id")
-            cast_cell, baseline = expected.get("cast_cell"), before.get("cast_request_offset")
-            # Some accepted 3.8 casts omit the cast number and are decoded
-            # as triggers. Require the exact outbound command to bind those
-            # effects to our action instead of counting passive triggers.
-            submitted = baseline is not None and any(
-                request.get("spell_id") == spell_id and request.get("cell") == cast_cell
-                and int(request.get("offset", -1)) > baseline
-                for request in payload.get("fight_cast_requests") or ()
-            )
-            cast_offset = min((int(event["offset"]) for event in fresh_fight_events
-                               if event.get("spell_id") == spell_id
-                               and (event.get("kind") == "spell_cast"
-                                    or (submitted and event.get("kind") == "spell_effect_trigger"
-                                        and event.get("destination_cell") == cast_cell))
-                               and (source is None or event.get("source_id") == source)), default=None)
-            exact_fight_confirmation = any(
-                event.get("kind") == "sequence_end" and event.get("sequence_type") in (None, 0)
-                and (source is None or event.get("author_id") == source)
-                and (spell_id is None or (cast_offset is not None and int(event["offset"]) > cast_offset))
-                for event in fresh_fight_events
-            )
+            exact_fight_confirmation = Hub._native_cast_receipt(pending, payload, fresh_fight_events) is not None
         elif action_kind == "end_turn":
             actor_id = before.get("fight_actor_id")
             exact_fight_confirmation = (
@@ -15811,15 +17421,37 @@ class Hub:
         return confirmed
 
     @staticmethod
+    def _attack_click_only_walked(pending: NativePendingAction, payload: dict) -> bool:
+        destination = pending.expected.get("target_cell")
+        character = payload.get("character") or {}
+        actor_id = character.get("entity_id")
+        if (type(destination) is not int or actor_id is None or character.get("cell") != destination
+                or blocking_context(payload) or payload.get("map_id") != pending.expected.get("map_id_at_attack")
+                or (payload.get("flow") or {}).get("client_port") != pending.before.get("client_port")):
+            return False
+        group = next((entry for entry in payload.get("groups") or ()
+                      if entry.get("entity_id") == pending.expected.get("group_id")), None)
+        if group is not None and group.get("cell") != destination:
+            return False
+        return any(event.get("kind") == "movement" and event.get("actor_id") == actor_id
+                   and event.get("end_cell") == destination
+                   and event.get("offset", -1) > pending.before.get("map_last_offset", -1)
+                   for event in payload.get("map_events") or ())
+
+    @staticmethod
     def _attack_target_moved(pending: NativePendingAction | None, payload: dict[str, Any], state: WorldState) -> bool:
-        """Recognize arrival at a pack's old cell after that pack moved."""
+        """Invalidate the planned pack after a map change or a missed approach."""
         if pending is None or pending.action != "attack_monster_group" or state.fight_phase != "out_of_fight":
             return False
         target_id = pending.expected.get("group_id")
         destination = pending.expected.get("target_cell")
         own_id = state.character.get("entity_id")
-        if target_id is None or destination is None or own_id is None or state.map_id != pending.expected.get("map_id_at_attack"):
+        if target_id is None or destination is None or own_id is None or state.map_id is None:
             return False
+        if state.map_id != pending.expected.get("map_id_at_attack"):
+            return any(event.get("kind") == "map_snapshot" and event.get("map_id") == state.map_id
+                       and event.get("offset", -1) > pending.before.get("map_last_offset", -1)
+                       for event in payload.get("map_events") or ())
         target = state.actors.get(int(target_id))
         if target is not None and target.cell is not None and int(target.cell) == int(destination):
             return False
@@ -15828,7 +17460,7 @@ class Hub:
                    and int(event.get("offset", -1)) > int(pending.before.get("map_last_offset", -1))
                    for event in payload.get("map_events") or ())
 
-    def _replan_moved_hunt(self, account_id: int, pending: NativePendingAction) -> None:
+    def _replan_moved_hunt(self, account_id: int, pending: NativePendingAction, current_map: int | None = None) -> None:
         run = self._agent_goals.get(int(account_id))
         if run is None or run.state not in {"running", "waiting_confirmation"}:
             return
@@ -15838,8 +17470,12 @@ class Hub:
             return
         hunt = job.get("pending_hunt") or {}
         if hunt.get("entity_id") == pending.expected.get("group_id"):
-            hunt["replans"] = int(hunt.get("replans", 0)) + 1
-            run.say("agent", "The pack moved while I approached; following its updated position.", kind="status")
+            if current_map is not None and current_map != hunt.get("map_id"):
+                job.pop("pending_hunt", None)
+                run.say("agent", "The map changed before the attack. Checking the new map for packs.", kind="status")
+            else:
+                hunt["replans"] = int(hunt.get("replans", 0)) + 1
+                run.say("agent", "The pack moved while I approached; following its updated position.", kind="status")
             self._agent_goal_store.save(run)
         self._combat_debug.record("target_moved", {"account_id": int(account_id), "group_id": pending.expected.get("group_id"),
                                                     "old_cell": pending.expected.get("target_cell")})
@@ -15860,6 +17496,8 @@ class Hub:
             return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "auction opened"}
         if (pending is not None and not pending.action.startswith("fight_")
                 and pending.action != "attack_monster_group" and (payload.get("fight") or {}).get("active")):
+            if pending.action == "choose_dialogue_reply" and pending.dispatch_finished_at is not None and not state.dialog:
+                self._record_quest_action_confirmation(int(account_id), pending, payload)
             self._native_pending.pop(int(account_id), None)
             for task in (pending.dispatch_task, pending.retry_task):
                 if task is not None and not task.done():
@@ -15867,7 +17505,7 @@ class Hub:
             return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "fight started"}
         if self._attack_target_moved(pending, payload, state):
             self._native_pending.pop(int(account_id), None)
-            self._replan_moved_hunt(account_id, pending)
+            self._replan_moved_hunt(account_id, pending, state.map_id)
             return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "target moved"}
         if not self._native_pending_transition(pending, payload, state):
             if self._native_fight_action_turn_expired(pending, state):
@@ -15876,17 +17514,16 @@ class Hub:
                 return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "turn advanced without confirmation"}
             return None
         self._native_pending.pop(int(account_id), None)
-        if pending.confirm_cast is not None:
-            pending.confirm_cast()
+        Hub._record_native_cast_receipt(pending, payload)
         self._note_confirmed_farm_arrival(int(account_id), pending, payload)
         self._clear_farming_recovery_budget(int(account_id), pending)
         if pending.action == "inventory_cleanup" and pending.expected.get("character_id") is not None:
             self._cleanup_status[int(pending.expected["character_id"])] = "Item removed; checking for more selected items"
         run = self._agent_goals.get(int(account_id))
         if pending.action == "attack_monster_group" and run is not None and (payload.get("fight") or {}).get("active"):
-            self._commit_pending_hunt(run)
+            self._commit_pending_hunt(run, payload)
         self._combat_debug.record("action_confirmed", {"account_id": int(account_id), "action": pending.action, "expected": pending.expected})
-        self._record_quest_action_confirmation(int(account_id), pending)
+        self._record_quest_action_confirmation(int(account_id), pending, payload)
         return {"state": "confirmed", "kind": "native_ui", "action": pending.action}
 
     def _observe_profile_native_pending(self, profile_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -15907,6 +17544,9 @@ class Hub:
             return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "auction opened"}
         if (pending is not None and not pending.action.startswith("fight_")
                 and pending.action != "attack_monster_group" and (payload.get("fight") or {}).get("active")):
+            if (profile_id == self._active_profile_id and pending.action == "choose_dialogue_reply"
+                    and pending.dispatch_finished_at is not None and not state.dialog):
+                self._record_quest_action_confirmation(self.account_manager.active_account_id, pending, payload)
             self._profile_native_pending.pop(profile_id, None)
             for task in (pending.dispatch_task, pending.retry_task):
                 if task is not None and not task.done():
@@ -15915,7 +17555,7 @@ class Hub:
         if self._attack_target_moved(pending, payload, state):
             self._profile_native_pending.pop(profile_id, None)
             if profile_id == self._active_profile_id:
-                self._replan_moved_hunt(self.account_manager.active_account_id, pending)
+                self._replan_moved_hunt(self.account_manager.active_account_id, pending, state.map_id)
             return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "target moved"}
         if not self._native_pending_transition(pending, payload, state):
             if self._native_fight_action_turn_expired(pending, state):
@@ -15924,19 +17564,18 @@ class Hub:
                 return {"state": "interrupted", "kind": "native_ui", "action": pending.action, "reason": "turn advanced without confirmation"}
             return None
         self._profile_native_pending.pop(profile_id, None)
-        if pending.confirm_cast is not None:
-            pending.confirm_cast()
+        Hub._record_native_cast_receipt(pending, payload)
         if profile_id == self._active_profile_id:
             self._note_confirmed_farm_arrival(self.account_manager.active_account_id, pending, payload)
             self._clear_farming_recovery_budget(self.account_manager.active_account_id, pending)
         run = self._agent_goals.get(self.account_manager.active_account_id) if profile_id == self._active_profile_id else None
         if pending.action == "attack_monster_group" and run is not None and (payload.get("fight") or {}).get("active"):
-            self._commit_pending_hunt(run)
+            self._commit_pending_hunt(run, payload)
         if pending.action == "inventory_cleanup" and pending.expected.get("character_id") is not None:
             self._cleanup_status[int(pending.expected["character_id"])] = "Item removed; checking for more selected items"
         self._combat_debug.record("action_confirmed", {"profile": profile_id, "action": pending.action, "expected": pending.expected})
         if profile_id == self._active_profile_id:
-            self._record_quest_action_confirmation(self.account_manager.active_account_id, pending)
+            self._record_quest_action_confirmation(self.account_manager.active_account_id, pending, payload)
         transition = {"state": "confirmed", "kind": "native_ui", "action": pending.action}
         record = self._profile_sessions.load(profile_id)
         if record is not None and record.state == "waiting_confirmation":
@@ -16727,13 +18366,12 @@ class Hub:
                             asyncio.create_task(self._recover_navigation_dialogue(account_id, selected))
                     else:
                         self._network_status = {"state": "listening", "result": self._network_status.get("result"), "error": None}
-                    self.broadcast("accounts.status", self.accounts_payload())
-                    self._send_network()
                     # The profile flow bypasses _observe_protocol_payload,
                     # which is where the legacy single-account path normally
-                    # wakes combat.  Do it here after publishing the selected
-                    # profile snapshot so the solver sees the fresh turn.
+                    # wakes combat. The selected profile is already current.
                     self._schedule_auto_fight()
+                    self._send_network()
+                    self.broadcast("accounts.status", self.accounts_payload())
                     # Profile-native confirmations are handled above rather than
                     # by _observe_protocol_payload.  Resume the same account goal
                     # explicitly once that barrier has cleared, so dialogue stages
@@ -16854,7 +18492,7 @@ class Hub:
         pl.attack_target = e
         self.agent.set_goal(f"attack {e.name}")
 
-    async def click_point(self, x: float, y: float, reason: str, cell: int | None = None) -> None:
+    async def click_point(self, x: float, y: float, reason: str, cell: int | None = None, *, modifiers=()) -> None:
         """Focus Dofus then make one geometry-based click without screen capture."""
         scope = (self._active_profile_id, self.account_manager.active_account_id)
         # The dashboard button necessarily steals focus. Return focus to Dofus
@@ -16873,6 +18511,8 @@ class Hub:
             "kind": "click", "x": round(x, 1), "y": round(y, 1),
             **({"cell": int(cell)} if cell is not None else {}), "reason": reason,
         }
+        if modifiers:
+            action["modifiers"] = list(modifiers)
         if not await self._execute_profile_action(action):
             focus = getattr(self.agent.ctl, "focus", None)
             if callable(focus):
@@ -17307,11 +18947,14 @@ class Hub:
 
     async def _click_workshop_text(self, label: str, *, recipe: bool, account_id: int, skill_id: int,
                                    selected_recipe: str | None = None,
-                                   workflow_ingredients: dict[int, int] | None = None) -> None:
+                                   workflow_ingredients: dict[int, int] | None = None,
+                                   expected_item_id: int | None = None) -> None:
         """Capture this account's client and locate a workshop label with OCR."""
         from .perception.crafting import (locate_recipe_search, locate_workshop_control,
             workshop_level_notification_visible, locate_single_filtered_recipe, selected_workshop_recipe_is_visible)
 
+        started = time.monotonic()
+        reading = {"passes": 0, "capture_ms": 0, "ocr_ms": 0, "filter_ms": 0}
         self._require_live_native_ui()
         profile = self._active_profile_id
         controller = getattr(self.agent.ctl, "inner", self.agent.ctl)
@@ -17329,8 +18972,13 @@ class Hub:
                     or recipe_ingredients({"ingredients": live.get("ingredients", ())}) != workflow_ingredients):
                 raise ValueError("workshop quantity or ingredients changed before crafting")
         async def read():
+            scan_started = time.monotonic()
             frame = await asyncio.to_thread(capture)
+            captured = time.monotonic()
             lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, self._allowed_ocr_image(frame))
+            reading["passes"] += 1
+            reading["capture_ms"] += round((captured - scan_started) * 1000)
+            reading["ocr_ms"] += round((time.monotonic() - captured) * 1000)
             guard()
             return frame, lines
         def save_diagnostic(frame, lines):
@@ -17346,24 +18994,37 @@ class Hub:
             except Exception as exc:
                 self.bus.log("warn", "ocr", f"could not save workshop OCR diagnostic: {exc}")
         frame, lines = await read()
-        if selected_recipe is not None and not selected_workshop_recipe_is_visible(lines, selected_recipe):
+        ingredients_prove_recipe = (expected_item_id is not None and bool(workflow_ingredients)
+                                    and self._game_data.recipe_output_for_ingredients(skill_id, workflow_ingredients)
+                                    == expected_item_id)
+        if (selected_recipe is not None and not ingredients_prove_recipe
+                and not selected_workshop_recipe_is_visible(lines, selected_recipe)):
+            # The ingredient packet can beat the selected-product paint.
+            await asyncio.sleep(.25)
+            frame, lines = await read()
+        if (selected_recipe is not None and not ingredients_prove_recipe
+                and not selected_workshop_recipe_is_visible(lines, selected_recipe)):
             await asyncio.to_thread(save_diagnostic, frame, lines)
             raise ValueError(f"could not verify selected workshop product {selected_recipe!r}; no craft was sent")
         existing_search = locate_recipe_search(lines, label) if recipe else None
         hit = locate_workshop_control(lines, label, recipe=recipe,
                                       recipe_below_y=existing_search[1] + 8 * frame.scale if existing_search else None)
         if recipe and hit is None:
+            hit = locate_single_filtered_recipe(lines, label)
+        if recipe and hit is None:
             search = locate_recipe_search(lines, label)
             if search is None:
                 await asyncio.to_thread(save_diagnostic, frame, lines)
                 raise ValueError(f"could not locate {label!r} or the Recipes search field")
             guard()
+            filter_started = time.monotonic()
             await self.click_point(search[0] / frame.scale, search[1] / frame.scale, "workshop recipe search")
-            for action in ({"kind": "key", "key": "a", "modifiers": ["cmd"], "reason": "select recipe search"},
-                           {"kind": "type", "text": label, "reason": "filter recipes"}):
+            for action in ({"kind": "key", "key": "a", "modifiers": ["cmd"], "reason": "workshop select recipe search"},
+                           {"kind": "type", "text": label, "reason": "workshop type recipe filter"}):
                 guard()
                 if not await self._execute_profile_action(action):
                     raise ValueError("could not focus the selected Dofus window for recipe search")
+            reading["filter_ms"] = round((time.monotonic() - filter_started) * 1000)
             # Search is client-side; let the list render, then inspect the
             # full allowed area again and exclude the search field itself.
             hit = None
@@ -17371,10 +19032,10 @@ class Hub:
                 await asyncio.sleep(.25)
                 frame, lines = await read()
                 hit = locate_workshop_control(lines, label, recipe=True, recipe_below_y=search[1] + 8 * frame.scale)
+                if hit is None:
+                    hit = locate_single_filtered_recipe(lines, label)
                 if hit is not None:
                     break
-            if hit is None:
-                hit = locate_single_filtered_recipe(lines, label)
             # Profession level-up notifications can temporarily cover the
             # filtered recipe name. Wait for the overlay to disappear and
             # verify the actual label; never guess from the filtered count.
@@ -17393,6 +19054,9 @@ class Hub:
             raise ValueError(f"could not uniquely locate {label!r} in the workshop recipe list; OCR diagnostic saved when available")
         guard()
         await self.click_point(hit[0] / frame.scale, hit[1] / frame.scale, f"workshop OCR: {label}")
+        log.info("workshop timing %s: %d ms total, %d ms input filter, %d ms capture, %d ms OCR in %d passes",
+                 "recipe" if recipe else "fusion", round((time.monotonic() - started) * 1000),
+                 reading["filter_ms"], reading["capture_ms"], reading["ocr_ms"], reading["passes"])
 
     async def _close_quest_workshop(self) -> None:
         if not self._selected_result().get("craft"):
@@ -17411,15 +19075,19 @@ class Hub:
 
     async def _send_bank_transfer(self, run, transfer) -> None:
         from .perception.bank import (
-            bank_item_visible, bank_panes, bank_quantity_dialog, bank_quantity_image, compact_bank_quantity_controls,
+            bank_category_tabs, bank_footer_crop, bank_footer_point, bank_item_visible, bank_panes, bank_quantity_dialog,
+            bank_selection, bank_slot, bank_sprite_matches, bank_transfer_menu_crop, bank_transfer_selection,
+            compact_bank_quantity_controls,
         )
+        from .ocr.backends import OcrLine
 
         self._require_live_native_ui()
         trip = run.job_spec["bank_trip"]
         profile = self._active_profile_id
         account = run.account_id
         name = transfer.get("name")
-        if not name:
+        batch = transfer.get("items")
+        if not name and not batch:
             raise ValueError("the selected bank item has no installed display name")
         direction = transfer["direction"]
         controller = getattr(self.agent.ctl, "inner", self.agent.ctl)
@@ -17440,15 +19108,21 @@ class Hub:
 
         def unchanged():
             inventory, storage = live()
-            current = bank_transfer_checkpoint(transfer, inventory, storage, direction=direction)
-            if any(current[key] != transfer[key] for key in ("bag_before", "bank_before", "bank_item_offset")):
-                raise ValueError("the bag or bank stock changed since the transfer was prepared")
+            for item in batch or [transfer]:
+                current = bank_transfer_checkpoint(item, inventory, storage, direction=direction)
+                if any(current[key] != item[key] for key in ("bag_before", "bank_before", "bank_item_offset")):
+                    raise ValueError("the bag or bank stock changed since the transfer was prepared")
             return inventory, storage
 
-        async def read():
+        async def capture_frame():
             live()
             frame = await asyncio.to_thread(capture)
-            lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, self._allowed_ocr_image(frame))
+            live()
+            return frame
+
+        async def read():
+            frame = await capture_frame()
+            lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, frame.image)
             live()
             return frame, lines
 
@@ -17468,12 +19142,13 @@ class Hub:
         inventory, storage = unchanged()
         source, destination = ("bag", "bank") if direction == "deposit" else ("bank", "bag")
         objects = inventory if source == "bag" else storage
-        duplicates = [obj for obj in objects.get("objects") or ()
-                      if (source != "bag" or obj.get("position") == 63)
-                      and type(obj.get("gid")) is int
-                      and norm(str(obj.get("name") or self._game_data.item_info(obj["gid"]).get("name") or "")) == norm(name)]
-        if len(duplicates) != 1 or duplicates[0].get("uid") != transfer["uid"]:
-            raise ValueError("the selected stack is ambiguous in the source inventory")
+        if not batch:
+            duplicates = [obj for obj in objects.get("objects") or ()
+                          if (source != "bag" or obj.get("position") == 63)
+                          and type(obj.get("gid")) is int
+                          and norm(str(obj.get("name") or self._game_data.item_info(obj["gid"]).get("name") or "")) == norm(name)]
+            if len(duplicates) != 1 or duplicates[0].get("uid") != transfer["uid"]:
+                raise BankStackNotVerified("the selected stack is ambiguous in the source inventory")
 
         frame, lines = await read()
         try:
@@ -17499,18 +19174,162 @@ class Hub:
                 panes = bank_panes(lines)
         if bank_quantity_dialog(lines, panes[source]) is not None or compact_bank_quantity_controls(lines, panes[source]) is not None:
             raise ValueError("a prior quantity dialog is still open")
+        category = bank_category_tabs(frame.image, panes[source])
+        if category is None:
+            raise BankStackNotVerified(f"could not identify the selected {source} category")
+        if not category[0]:
+            await act(point(frame, category[1]))
+            frame, lines = await read()
+            panes = bank_panes(lines)
+            category = bank_category_tabs(frame.image, panes[source])
+            if category is None or not category[0]:
+                raise BankStackNotVerified(f"could not open All items in the {source} pane")
         modifier = ["cmd"] if sys.platform == "darwin" else ["ctrl"]
+        if batch:
+            pane = panes["bag"]
+            icon_png = getattr(self, "_bank_icon_png", None)
+            started = time.monotonic()
+
+            async def read_footer(*, expect_selected=False):
+                if expect_selected:
+                    await asyncio.sleep(.12)
+                frame = await capture_frame()
+                region = bank_footer_crop(frame.image, pane)
+                if region is not None:
+                    cropped, x, y = region
+                    raw = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, cropped)
+                    found = bank_selection([OcrLine(line.text, tuple(
+                        value / 3 + (x, y)[i % 2] for i, value in enumerate(line.box))) for line in raw], pane)
+                    if found or not expect_selected:
+                        return frame, found
+                lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, frame.image)
+                return frame, bank_selection(lines, pane)
+
+            if icon_png is None:
+                raise BankStackNotVerified("item icons are unavailable for a batch transfer")
+            if not pane.search_empty:
+                await act(point(frame, pane.search))
+                await act({"kind": "key", "key": "a", "modifiers": modifier, "reason": "bank select search text"})
+                await act({"kind": "key", "key": "backspace", "reason": "bank clear search"})
+                await asyncio.sleep(.2)
+                frame, lines = await read()
+                pane = bank_panes(lines)["bag"]
+                if not pane.search_empty:
+                    raise BankStackNotVerified("the inventory search is still filtered")
+
+            batch_slots = {item["slot_index"] for item in batch}
+            anchor_index = next(index for index in range(len(batch_slots) + 1) if index not in batch_slots)
+
+            async def clear_selection(frame):
+                # An ordinary click on the item grid clears the client's
+                # multi-selection without sending a transfer.
+                await act(point(frame, bank_slot(pane, anchor_index)))
+                await act(point(frame, bank_footer_point(pane), kind="move"))
+                frame, selection = await read_footer()
+                if selection:
+                    raise ValueError("the bank selection could not be cleared safely")
+                return frame
+
+            bag_icons = {obj["uid"]: obj.get("icon_id") for obj in (inventory.get("objects") or ())
+                         if obj.get("position") == 63 and obj.get("uid") is not None}
+            match_counts = {}
+            for icon in bag_icons.values():
+                match_counts[icon] = match_counts.get(icon, 0) + 1
+
+            def sprite_slots():
+                slots = set()
+                for item in batch:
+                    icon = bag_icons.get(item["uid"])
+                    if (type(icon) is int and match_counts[icon] == 1
+                            and (png := icon_png(icon))
+                            and bank_sprite_matches(frame.image, pane, item["slot_index"], png)):
+                        slots.add(item["slot_index"])
+                return slots
+
+            matching = await asyncio.to_thread(sprite_slots)
+            matched_at = time.monotonic()
+            log.info("bank sprite check: %d/%d matched at %dx%d (slot scale %.1f)",
+                     len(matching), len(batch), frame.image.shape[1], frame.image.shape[0], pane.scale)
+            if len(matching) < 2:
+                raise BankStackNotVerified("fewer than two inventory stacks matched their visible icons")
+            frame = await clear_selection(frame)
+            selected = []
+            for item in batch:
+                if item["slot_index"] in matching:
+                    slot = bank_slot(pane, item["slot_index"])
+                    await act({**point(frame, slot), "modifiers": ["ctrl"]})
+                    selected.append((item, slot))
+            # Keep the hover-only footer visible while moving clear of the
+            # last item's tooltip.
+            await act(point(frame, bank_footer_point(pane), kind="move"))
+            frame, selection = await read_footer(expect_selected=True)
+            if selection and len(selected) >= 2 and selection[0] == len(selected) + 1:
+                # The ordinary click becomes the first member when
+                # Ctrl-click promotes a single selection to a group. Require
+                # that extra member before removing it, so a missed item
+                # click cannot leave the anchor in a same-size selection.
+                await act({**point(frame, bank_slot(pane, anchor_index)), "modifiers": ["ctrl"]})
+                await act(point(frame, bank_footer_point(pane), kind="move"))
+                frame, selection = await read_footer(expect_selected=True)
+            else:
+                observed = selection[0] if selection else "unreadable"
+                await clear_selection(frame)
+                raise BankStackNotVerified(
+                    f"{len(selected)}/{len(batch)} targets matched ({len(matching)} by icon); "
+                    f"expected selection with anchor, got {observed}")
+            if len(selected) < 2 or selection is None or selection[0] != len(selected):
+                await clear_selection(frame)
+                displayed = selection[0] if selection else "unreadable"
+                raise BankStackNotVerified(
+                    f"{len(selected)}/{len(batch)} targets matched ({len(matching)} by icon); selected count was {displayed}")
+            arrow = selection[1]
+            await act(point(frame, arrow))
+            await asyncio.sleep(.2)
+            frame = await capture_frame()
+            cropped, x, y = bank_transfer_menu_crop(frame.image, arrow, pane)
+            raw = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, cropped)
+            command = bank_transfer_selection([OcrLine(line.text, tuple(
+                value / 2 + (x, y)[i % 2] for i, value in enumerate(line.box))) for line in raw], arrow, pane)
+            if command is None:
+                lines = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, frame.image)
+                command = bank_transfer_selection(lines, arrow, pane)
+            if command is None:
+                await clear_selection(frame)
+                raise BankStackNotVerified("the bank did not show a unique Transfer Selection command")
+            unchanged()
+            transfer["items"] = [item for item, _ in selected]
+            transfer["issued"] = True
+            self._agent_goal_store.save(run)
+            await act(point(frame, command))
+            log.info("bank batch dispatched: %d stacks, %d sprite matches, %.2fs preparation, %.2fs after matching",
+                     len(selected), len(matching), matched_at - started, time.monotonic() - matched_at)
+            return
         await act(point(frame, panes[source].search))
-        await act({"kind": "key", "key": "a", "modifiers": modifier, "reason": "select bank search"})
-        await act({"kind": "type", "text": name, "reason": "filter bank items"})
+        await act({"kind": "key", "key": "a", "modifiers": modifier, "reason": "bank select search text"})
+        await act({"kind": "type", "text": name, "reason": "bank filter items"})
         await asyncio.sleep(.35)
         frame, before = await read()
+        panes = bank_panes(before, search_text=name)
         pane = panes[source]
         # The client search is a substring filter (including item
         # descriptions). It can leave several distinct items visible.
         selected = None
-        for column in range(5):
-            slot = (pane.slot[0] + column * pane.scale * .86, pane.slot[1])
+        icon_png = getattr(self, "_bank_icon_png", None)
+        icon = self._game_data.item_info(transfer["item_id"]).get("icon_id") if icon_png is not None else None
+        if type(icon) is int:
+            matching_objects = [obj for obj in objects.get("objects") or ()
+                                if (source != "bag" or obj.get("position") == 63)
+                                and type(obj.get("gid")) is int
+                                and self._game_data.item_info(obj["gid"]).get("icon_id") == icon]
+            if len(matching_objects) == 1 and matching_objects[0].get("uid") == transfer["uid"]:
+                png = await asyncio.to_thread(icon_png, icon)
+                if png:
+                    hits = await asyncio.to_thread(lambda: [
+                        column for column in range(5) if bank_sprite_matches(frame.image, pane, column, png)])
+                    if len(hits) == 1:
+                        selected = bank_slot(pane, hits[0])
+        for column in range(5) if selected is None else ():
+            slot = bank_slot(pane, column)
             await act(point(frame, slot, kind="move"))
             await asyncio.sleep(.6)
             frame, lines = await read()
@@ -17519,7 +19338,7 @@ class Hub:
                 break
             before = lines
         if selected is None:
-            raise ValueError(f"could not confirm the item tooltip for {name}")
+            raise BankStackNotVerified(f"could not confirm the item tooltip for {name}")
 
         unchanged()
         transfer["issued"] = True
@@ -17562,24 +19381,11 @@ class Hub:
                 return
             compact = compact_bank_quantity_controls(lines, pane)
             if compact is not None:
-                field, _, _ = compact
-                await act(point(frame, field))
-                await act({"kind": "key", "key": "a", "modifiers": modifier, "reason": "select bank quantity"})
-                await act({"kind": "type", "text": str(transfer["quantity"]), "reason": "set bank quantity"})
-                for delay in (0, .3, .45):
-                    if delay:
-                        await asyncio.sleep(delay)
-                    frame, lines = await read()
-                    compact = compact_bank_quantity_controls(lines, pane)
-                    if compact is None:
-                        raise ValueError("the bank quantity control changed before confirmation")
-                    _, button, region = compact
-                    digits = bank_quantity_image(self._allowed_ocr_image(frame), region)
-                    values = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, digits)
-                    if len(values) == 1 and values[0].text.strip() == str(transfer["quantity"]):
-                        await act(point(frame, button))
-                        return
-                raise ValueError("the game did not display the requested transfer quantity")
+                # The compact picker opens with the quantity already selected.
+                await act({"kind": "type", "text": f"{transfer['quantity']}\n",
+                           "reason": "bank enter and confirm quantity"})
+                return
+        raise ValueError("the bank did not show a readable transfer quantity picker")
 
     async def _close_unexpected_market(self, *, include_listing: bool = False) -> None:
         if not (self._selected_result().get("market") or {}).get("house_open"):
@@ -17598,6 +19404,26 @@ class Hub:
         job = run.job_spec.get("craft_job")
         craft = state.craft
         if job and craft is None:
+            if job.get("stage") == "crafting" and job.get("workflow_step_id") is not None:
+                profession = run.job_spec.get("profession_goal") or run.job_spec.get("then_professions") or {}
+                if state.inventory.get("observed") is not True:
+                    self._wait_for_live_map(run)
+                    return
+                before = job.get("xp_before") or {}
+                observed = profession_observation(self._selected_result(), job.get("job_id")) or {}
+                steps = (run.job_spec.get("workflow") or {}).get("steps") or ()
+                step = next((row for row in steps if row["id"] == job["workflow_step_id"]
+                             and row["type"] == "craft" and row.get("item_id") == job["item_id"]), None)
+                if (step and not job.get("workflow_counted") and step["crafted"] < step["quantity"]
+                        and state.character.get("entity_id") == profession.get("character_id")
+                        and type(observed.get("xp")) is int and type(before.get("xp")) is int
+                        and observed["xp"] > before["xp"] and closed_workflow_craft_confirmed(job, state.inventory)):
+                    step["crafted"] += 1
+                    totals = step.setdefault("xp", {"observed_xp": 0, "measured_crafts": 0, "unknown_crafts": 0})
+                    totals["observed_xp"] += observed["xp"] - before["xp"]
+                    totals["measured_crafts"] += 1
+                    job.update(stage="closing", workflow_counted=True)
+                    self._agent_goal_store.save(run)
             if job.get("stage") == "closing":
                 if job.get("workflow_xp_pending"):
                     self._record_workflow_craft_xp(run, job)
@@ -17615,13 +19441,14 @@ class Hub:
                 run.say("agent", f"Workshop closed after crafting {job['name']}; continuing the quest.", kind="status")
                 if self.loop is not None:
                     self.loop.call_soon(lambda: self.loop.create_task(self._advance_agent_goal(run.account_id)))
-            elif job.get("stage") == "new":
+            elif job.get("stage") in {"new", "selecting"}:
                 # A failed selection can be resumed after a backend/game
-                # restart, when the old workshop is naturally closed.
+                # restart, when the old workshop is naturally closed. The
+                # fuse action can only have been sent in the crafting stage.
                 run.job_spec.pop("craft_job", None)
                 run.job_spec.pop("craft_batch_active", None)
                 run.set_state("running")
-                run.say("agent", "Workshop is closed; returning to the quest route to reopen it.", kind="status")
+                run.say("system", "Workshop closed before fusion. Reopening it for the same recipe.", kind="status")
                 if self.loop is not None:
                     self.loop.call_soon(lambda: self.loop.create_task(self._advance_agent_goal(run.account_id)))
             else:
@@ -17721,7 +19548,8 @@ class Hub:
             self._queue_native_ui_action("craft_fuse",
                 self._click_workshop_text("Fusionner", recipe=False, account_id=run.account_id, skill_id=job["skill_id"],
                                           selected_recipe=job["name"],
-                                          workflow_ingredients=wanted if verify_single_craft else None),
+                                          workflow_ingredients=wanted if verify_single_craft else None,
+                                          expected_item_id=job["item_id"] if verify_single_craft else None),
                 "waiting for the game to confirm the craft result", {"craft": "result"})
             job["stage"] = "crafting"
             run.say("agent", f"Ingredients confirmed. Crafting {job['name']}.", kind="status")
@@ -17813,12 +19641,13 @@ class Hub:
 
     async def click_cell(self, cell: int, reason: str = "semi-auto map click", *,
                          top_corner: bool = False, clear_player: bool = True,
-                         inset: tuple[float, float] = (0.0, 0.0)) -> tuple[float, float]:
+                         inset: tuple[float, float] = (0.0, 0.0),
+                         try_visible_insets: bool = False, target_pack_id: int | None = None) -> tuple[float, float]:
         """Semi-auto: click one decoded map cell and then stop."""
         if not 0 <= int(cell) < 560:
             raise ValueError("invalid map cell")
         result = self._selected_result()
-        if clear_player:
+        if clear_player and not try_visible_insets:
             if (result.get("map_id") is not None and not (result.get("fight") or {}).get("active")
                     and (result.get("character") or {}).get("cell") is not None):
                 result = await self._step_aside_for_map_click(int(cell), WorldState.from_scan(result), result, reason)
@@ -17837,7 +19666,47 @@ class Hub:
         ww = float(content.w) if content is not None else self.agent._window_w()
         wh = float(content.h) if content is not None else self.agent._window_h()
         grid = self.agent.perceiver.grid_for(ww, wh)
+        if target_pack_id is not None:
+            latest = self._selected_result()
+            state = WorldState.from_scan(latest)
+            actor = state.actors.get(target_pack_id)
+            if (state.map_id != result.get("map_id") or blocking_context(latest) or actor is None
+                    or actor.kind != "monster_group" or not actor.alive or actor.cell != cell):
+                raise MonsterPackUnavailable("monster pack or map context changed before the click")
+            result = latest
+            inset = monster_pack_click_inset(grid, latest, state, target_pack_id, cell)
         x, y = world_cell_point(grid, result, int(cell), top_corner=top_corner)
+        if try_visible_insets:
+            region = await self._allowed_click_region()
+            latest = self._selected_result()
+            if latest.get("map_id") != result.get("map_id") or blocking_context(latest):
+                raise ValueError("the map or interface changed while locating the walking cell")
+            state = WorldState.from_scan(latest)
+            available = []
+            inside_area = False
+            for dx, dy in (inset, (0, 0), (-.85, 0), (.85, 0), (0, .72), (-.45, .35), (.45, .35)):
+                point = x + dx * grid.cw / 2, y + dy * grid.ch / 2
+                if region is not None and not area_contains(region[2], point[0] / region[0], point[1] / region[1]):
+                    continue
+                inside_area = True
+                if monster_pack_covers_point(grid, latest, state, point):
+                    continue
+                available.append(((dx, dy), point))
+                if not clear_player or not player_obscures_screen_point(state, grid, point):
+                    inset = dx, dy
+                    break
+            else:
+                if not inside_area:
+                    raise OutsideAllowedArea("walking cell is outside the configured allowed area")
+                if not available:
+                    raise MapClickObscured(f"a monster pack covers walking cell {cell}")
+                inset, point = available[0]
+                latest = await self._step_aside_for_map_click(
+                    int(cell), state, latest, reason,
+                    obscures=lambda current: player_obscures_screen_point(current, grid, point),
+                )
+                if monster_pack_covers_point(grid, latest, WorldState.from_scan(latest), point):
+                    raise MapClickObscured(f"a monster pack moved onto the walking aim for cell {cell}")
         x += inset[0] * grid.cw / 2
         y += inset[1] * grid.ch / 2
         await self.click_point(x, y, reason, int(cell))
@@ -17882,7 +19751,8 @@ class Hub:
             pending.expected["target_cell"] = int(actor.cell)
             pending.before["map_last_offset"] = max((int(event.get("offset", -1))
                                                      for event in result.get("map_events") or ()), default=-1)
-        await self.click_cell(int(actor.cell), f"attack monster group {entity_id}", clear_player=False)
+        await self.click_cell(int(actor.cell), f"attack monster group {entity_id}",
+                              clear_player=False, target_pack_id=entity_id)
 
     async def _step_aside_for_map_click(self, cell: int, state: WorldState, result: dict,
                                        reason: str, *, aim_above: bool = False, obscures=None) -> dict:
@@ -18476,18 +20346,37 @@ class Hub:
             self.bus.log("info", "control", f"fight-result detection unavailable: {exc}")
             return False
 
-    async def _release_notice_confirmation(self, frame, lines: list[dict]) -> tuple[float, float] | None:
-        from .world.ui_observation import release_notice_button_region
+    async def _visible_information_confirmation(self, frame, lines: list[dict]) -> tuple[float, float] | None:
+        from .world.ui_observation import (information_dialog_dismiss_button, release_notice_button_region,
+                                           roleplay_inactivity_region)
 
         height, width = frame.image.shape[:2]
         scale = float(frame.scale)
-        region = release_notice_button_region(lines, width / scale, height / scale)
+        button = information_dialog_dismiss_button(lines, width / scale, height / scale)
+        if button is not None:
+            return button
+        idle = roleplay_inactivity_region(lines, width / scale, height / scale)
+        region = idle or release_notice_button_region(lines, width / scale, height / scale)
         if region is None:
             return None
         from PIL import Image
         import numpy as np
 
         left, top, right, bottom = (int(value * scale) for value in region)
+        if idle:
+            # The verified inactivity warning has a single centered green
+            # acknowledgment. Its tiny white OK label can disappear in OCR.
+            rgb = frame.image[top:bottom, left:right, :3].astype(np.int16)
+            green = (rgb[:, :, 1] > 100) & (rgb[:, :, 1] > rgb[:, :, 0] + 8) & (rgb[:, :, 2] < 85)
+            ys = np.flatnonzero(green.sum(axis=1) > green.shape[1] * .35)
+            if len(ys):
+                button = green[ys.min():ys.max() + 1]
+                columns = np.flatnonzero(button.sum(axis=0) > len(button) * .75)
+                if (len(columns) > green.shape[1] * .35 and len(button) > 10 * scale
+                        and len(columns) >= .9 * (columns[-1] - columns[0] + 1) and np.all(np.diff(ys) == 1)
+                        and abs((columns[0] + columns[-1]) / 2 - green.shape[1] / 2) < green.shape[1] * .10):
+                    return ((left + (columns[0] + columns[-1]) / 2) / scale,
+                            (top + (ys.min() + ys.max()) / 2) / scale)
         pixels = np.asarray(Image.fromarray(frame.image[top:bottom, left:right]).convert("RGB")
                             .resize(((right - left) * 3, (bottom - top) * 3)))
         # Vision misses the very small white label on Dofus' bright green
@@ -18504,10 +20393,11 @@ class Hub:
         return ((left + (x1 + x2) / 6) / scale, (top + (y1 + y2) / 6) / scale)
 
     async def _dismiss_visible_main_menu(self, profile_id: str | None, *, frame=None, lines=None) -> bool:
-        """Close the main menu when its title and controls are visible."""
+        """Close verified role-play overlays before a goal resumes."""
         from .world.ui_observation import main_menu_visible
         if profile_id != self._active_profile_id:
             return False
+        source_map = self._selected_result().get("map_id")
         try:
             if lines is None:
                 if frame is None:
@@ -18516,7 +20406,15 @@ class Hub:
                     capture = (lambda: controller.capture_for_pid(process.pid)) if process is not None and hasattr(controller, "capture_for_pid") else controller.capture
                     frame = await asyncio.to_thread(capture)
                 raw = await asyncio.to_thread(self.agent.perceiver.ocr.recognize, self._allowed_ocr_image(frame))
-                lines = [{"text": line.text} for line in raw]
+                lines = [{"text": line.text, "box": [float(value) / frame.scale for value in line.box]} for line in raw]
+                if source_map is not None and frame is not None and not blocking_context(self._selected_result()):
+                    button = await self._visible_information_confirmation(frame, lines)
+                    if (button is not None and profile_id == self._active_profile_id
+                            and self._selected_result().get("map_id") == source_map
+                            and not blocking_context(self._selected_result())):
+                        await self.click_point(*button, "dismiss a verified information popup before resuming")
+                        self.bus.log("info", "control", "dismissed an OCR-confirmed information popup")
+                        return True
             if not main_menu_visible(lines):
                 return False
             if profile_id != self._active_profile_id or (self._selected_result().get("fight") or {}).get("active"):
@@ -18645,6 +20543,32 @@ class Hub:
         run = self._agent_goals.get(account_id)
         handoff_key = (account_id, profile_id)
         if (state.fight_phase in {"placement", "turn", "turn_end"} and run is not None
+                and run.state in {"running", "waiting_confirmation"}):
+            branch_fight = run.job_spec.get("dialogue_branch_fight")
+            history = run.job_spec.get("quest_dialogue_history") or []
+            attempt = run.job_spec.get("open_quest_dialogue") or (history[-1] if history else {})
+            turns = attempt.get("turns") or ()
+            last_action = run.last_action or {}
+            if (not branch_fight and attempt.get("path_scoped") and attempt.get("npc_id") is not None
+                    and turns and last_action.get("action") == "choose_dialogue_reply"
+                    and (last_action.get("args") or {}).get("reply_id") == turns[-1]["reply_id"]):
+                from .world.dialogue_branches import fresh_dialogue_fight
+
+                # The legacy scanner observes fight starts before it polls
+                # pending native actions. The reply and fight can share a batch.
+                if profile_id is None and not turns[-1].get("confirmed") and not state.dialog:
+                    pending = self._native_pending.get(account_id)
+                    if pending and pending.action == "choose_dialogue_reply" and pending.dispatch_finished_at is not None:
+                        self._record_quest_action_confirmation(account_id, pending, payload)
+                context = fresh_dialogue_fight(attempt, payload)
+                if context is not None:
+                    run.job_spec.pop("open_quest_dialogue", None)
+                    branch_fight = {**context, "attempt": attempt}
+                    run.job_spec["dialogue_branch_fight"] = branch_fight
+                    self._agent_goal_store.save(run)
+            if branch_fight and quest_dialogue_combat_focus(payload, branch_fight["attempt"]["progress"]):
+                branch_fight["required_combat"] = True
+        if (state.fight_phase in {"placement", "turn", "turn_end"} and run is not None
                 and run.state in {"running", "waiting_confirmation"} and run.job_kind in {"questing", "supervisor"}
                 and (run.last_action or {}).get("action") == "choose_dialogue_reply"
                 and not (run.job_spec.get("quest_fight_context") or {}).get("dialogue_combat_verified")):
@@ -18666,9 +20590,24 @@ class Hub:
                 and (self._farming_action_job(run) or {}).get("pending_hunt")):
             # A fight-start event is sufficient even if auto-fight was already
             # armed or its attack confirmation arrived in another snapshot.
-            self._commit_pending_hunt(run)
+            self._commit_pending_hunt(run, payload)
         if state.fight_phase == "out_of_fight":
             if run is not None:
+                branch_fight = run.job_spec.get("dialogue_branch_fight")
+                if branch_fight:
+                    loss = quest_combat_defeat(branch_fight, payload)
+                    result_seen = any(event.get("kind") == "fight_result" and event.get("offset", -1) > branch_fight["previous_offset"]
+                                      for event in payload.get("fight_events") or ())
+                    if result_seen or (payload.get("flow") or {}).get("client_port") != branch_fight["client_port"]:
+                        run.job_spec.pop("dialogue_branch_fight", None)
+                        attempt = branch_fight["attempt"]
+                        if loss and not branch_fight.get("required_combat") and run.state in {"running", "waiting_confirmation"}:
+                            # The journal can briefly be incomplete while the
+                            # client exits combat. Recheck it on the role-play map.
+                            self._remember_dialogue_defeat(run, attempt, loss)
+                            run.set_state("waiting_confirmation")
+                            self._schedule_farming_recheck(account_id, delay_s=.5)
+                        self._agent_goal_store.save(run)
                 context = run.job_spec.get("quest_fight_context")
                 if context:
                     loss = quest_combat_defeat(context, payload)
@@ -18684,7 +20623,7 @@ class Hub:
                                            and event.get("offset", -1) > matchup["previous_result_offset"]
                                            for entry in event.get("rewards") or ()
                                            if entry.get("actor_id") == context.get("character_id")), None)
-                            if reward and reward.get("outcome") == 0:
+                            if reward and reward.get("outcome") == 0 and not context.get("control_failure"):
                                 job.setdefault("drop_matchups", {})[matchup["signature"]] = "defeat"
                                 self._agent_goal_store.save(run)
                             elif reward and reward.get("outcome") == 2 and type(matchup["total_level"]) is int:
@@ -18694,7 +20633,7 @@ class Hub:
                                     previous if type(previous) is int else 0, matchup["total_level"])
                                 self._agent_goal_store.save(run)
                     focus = run.job_spec.get("quest_objective_focus") or {}
-                    if (loss and run.state in {"running", "waiting_confirmation"}
+                    if (loss and not run.job_spec.get("dialogue_branch_retry") and run.state in {"running", "waiting_confirmation"}
                             and all(focus.get(key) == loss.get(key) for key in ("quest_id", "step_id", "objective_id"))):
                         run.job_spec["quest_defeat_evidence"] = loss
                         run.set_state("paused", error="Confirmed quest fight defeat awaiting review")
@@ -18713,7 +20652,7 @@ class Hub:
             # attack-action acknowledgement. Preserve its context on that
             # authoritative edge too, so its result is counted exactly once.
             if deliberate:
-                self._commit_pending_hunt(run)
+                self._commit_pending_hunt(run, payload)
             focus = run.job_spec.get("quest_objective_focus")
             last_action = (run.last_action or {}).get("action")
             if (focus and run.job_kind in {"questing", "supervisor"} and not run.job_spec.get("quest_fight_context")
@@ -18760,9 +20699,9 @@ class Hub:
         self._observed_turn_tokens[key] = token
         if token is None or token == previous:
             return
-        me = self._auto_fight_self(state)
-        if me is not None and token[1] == me.id:
-            self.bus.log("info", "combat", f"live turn {token[0]} is yours; waking auto-fight")
+        me = self._auto_fight_actor(state, payload.get("fight") or {})
+        if me is not None:
+            self.bus.log("info", "combat", f"live turn {token[0]} belongs to your fighter {me.id}; waking auto-fight")
             # Profile captures do not take the managed-account observation
             # path.  Schedule immediately here as well as from the monitor;
             # this removes the one-poll race where a manual/fast turn edge
@@ -18771,7 +20710,7 @@ class Hub:
         elif token[1] is None:
             self.bus.log("warn", "combat", "received a turn edge but the actor id is not decoded yet")
         else:
-            self.bus.log("info", "combat", f"live turn {token[0]} belongs to actor {token[1]}; waiting for {me.id if me else 'your fighter identity'}")
+            self.bus.log("info", "combat", f"live turn {token[0]} belongs to another fighter {token[1]}")
 
     async def _arm_agent_auto_fight(self, account_id: int | None = None, profile_id: str | None = None) -> None:
         """Arm the identical Fight-tab solver after an agent engagement."""
@@ -18784,7 +20723,8 @@ class Hub:
             return
         try:
             await self.start_auto_fight()
-            self.bus.log("info", "combat", "agent fight handoff complete; auto-fight is armed")
+            if self._auto_fight.enabled and run.state in {"running", "waiting_confirmation"}:
+                self.bus.log("info", "combat", "agent fight handoff complete; auto-fight is armed")
         except Exception as exc:
             # Keep the goal waiting on the authoritative fight state; do not
             # fake success or send any further combat input when arming fails.
@@ -18905,7 +20845,8 @@ class Hub:
 
     async def use_interactive(self, element_id: int, cell: int, *, close_quest_dialog: bool = False,
                               transition_target: bool = False, native: bool = False, harvest: bool = False,
-                              alternate_transition: bool = False, transition_skill_id: int | None = None) -> None:
+                              alternate_transition: bool = False, transition_skill_id: int | None = None,
+                              resolve_menu: bool = True, queue_modifier: str | None = None) -> None:
         """Use a visible interactive through transport or native UI."""
         result = self._selected_result()
         interactives = result.get("interactives") or []
@@ -18922,7 +20863,7 @@ class Hub:
             if item.get("available") is False:
                 raise ValueError("clickable is currently unavailable")
             run = self._agent_goals.get(self.account_manager.active_account_id)
-            may_open_menu = (not transition_target and item.get("resource_id") is None
+            may_open_menu = (resolve_menu and not transition_target and item.get("resource_id") is None
                              and len(item.get("skill_actions") or ()) > 1 and run is not None
                              and run.state in {"running", "waiting_confirmation"})
             if may_open_menu and await self._resolve_interactive_menu(int(element_id), int(result["map_id"])):
@@ -18965,6 +20906,14 @@ class Hub:
                     await self._validate_allowed_click(*anchor)
             if anchor is None and transition_target:
                 raise ValueError("transition position or sprite mesh is missing from installed game assets; no click was sent")
+            source = ("client grid projection and tooltip-verified resource asset" if pivot_only
+                      else "client grid projection and installed sprite mesh")
+            if anchor is None:
+                anchor = self._map_assets.interactive_visual_center(source_map, int(element_id), grid)
+                source = "estimated asset sprite-body centre"
+            if anchor is None:
+                anchor = grid.center(int(cell))
+                source = "protocol cell centre"
             if transition_target:
                 try:
                     await self._validate_allowed_click(*anchor)
@@ -18984,16 +20933,18 @@ class Hub:
             latest = self._selected_result()
             if latest.get("map_id") != source_map:
                 raise ValueError("map changed while locating the interactive; no click was sent")
-            # A door sprite can be well above and to the side of its logical
-            # cell. Test player overlap where the click will actually land.
-            aim_cell = grid.cell_at(*anchor) if anchor is not None else None
+            # A sprite can sit above or beside its approach cell. Use the
+            # actual click point to decide whether our character covers it.
+            aim_cell = grid.cell_at(*anchor)
             live_state = WorldState.from_scan(latest)
-            if transition_target and player_obscures_screen_point(live_state, grid, anchor):
+            if transition_target and (player_obscures_screen_point(live_state, grid, anchor)
+                                      or monster_pack_covers_point(grid, latest, live_state, anchor)):
                 region = await self._allowed_click_region()
 
                 def visible_mesh_point(x, y):
                     target = grid.cell_at(x, y)
-                    if target is None or player_obscures_screen_point(live_state, grid, (x, y)):
+                    if (target is None or player_obscures_screen_point(live_state, grid, (x, y))
+                            or monster_pack_covers_point(grid, latest, live_state, (x, y))):
                         return False
                     if region is None:
                         return True
@@ -19009,17 +20960,22 @@ class Hub:
                 if latest.get("map_id") != source_map:
                     raise ValueError("map changed while checking the doorway")
                 live_state = WorldState.from_scan(latest)
-            try:
-                options = {}
-                if transition_target:
-                    options["obscures"] = lambda current: player_obscures_screen_point(current, grid, anchor)
-                latest = await self._step_aside_for_map_click(int(cell) if aim_cell is None else aim_cell,
-                                                             live_state, latest,
-                                                             f"use {label}", **options)
-            except MapClickObscured as exc:
-                if harvest:
-                    raise HarvestNodeUnavailable(str(exc)) from exc
-                raise
+            if queue_modifier is not None:
+                # A normal movement click would clear the client's queue.
+                if player_obscures_screen_point(live_state, grid, anchor):
+                    raise HarvestNodeUnavailable("player obscures the queued harvest point")
+            else:
+                try:
+                    latest = await self._step_aside_for_map_click(int(cell) if aim_cell is None else aim_cell,
+                                                                 live_state, latest, f"use {label}",
+                                                                 obscures=lambda current: player_obscures_screen_point(
+                                                                     current, grid, anchor))
+                except MapClickObscured as exc:
+                    if harvest:
+                        raise HarvestNodeUnavailable(str(exc)) from exc
+                    raise
+            if transition_target and monster_pack_covers_point(grid, latest, WorldState.from_scan(latest), anchor):
+                raise MapClickObscured(f"a monster pack covers the click for {label}")
             latest_item = next((entry for entry in latest.get("interactives") or ()
                                 if entry.get("id") == int(element_id) and entry.get("cell") == int(cell)), None)
             if harvest and (latest.get("map_id") != result.get("map_id") or latest_item is None
@@ -19033,15 +20989,6 @@ class Hub:
                 for entry in latest.get("interactives") or ()
             ):
                 raise ValueError("map or interactive changed while locating the sprite; no click was sent")
-            if anchor is not None:
-                source = ("client grid projection and tooltip-verified resource asset" if pivot_only
-                          else "client grid projection and installed sprite mesh")
-            else:
-                anchor = self._map_assets.interactive_visual_center(int(result.get("map_id")), int(element_id), grid)
-                source = "estimated asset sprite-body centre"
-            if anchor is None:
-                anchor = grid.center(int(cell))
-                source = "protocol cell centre"
             if latest_item is not None and latest_item.get("resource_id") is not None:
                 # The last movement packet can lag the rendered character.
                 # Hovering the actual target reveals a player-name tooltip
@@ -19086,10 +21033,11 @@ class Hub:
                     if (x1 - 3 * grid.cw * frame.scale <= px <= x2 + 3 * grid.cw * frame.scale
                             and y1 - 2 * grid.ch * frame.scale <= py <= y2 + 5 * grid.ch * frame.scale):
                         tooltip_labels.add(text)
-                if pivot_only and not expected_labels.intersection(tooltip_labels):
+                if (pivot_only or queue_modifier is not None) and not expected_labels.intersection(tooltip_labels):
                     raise HarvestNodeUnavailable(f"the projected sprite did not show a verified {live_item.get('name') or label} tooltip; no click was sent")
             click_reason = f"harvest {label}" if latest_item is not None and latest_item.get("resource_id") is not None else f"use {label}"
-            await self.click_point(float(anchor[0]), float(anchor[1]), click_reason, int(cell))
+            await self.click_point(float(anchor[0]), float(anchor[1]), click_reason, int(cell),
+                                   **({"modifiers": (queue_modifier,)} if queue_modifier is not None else {}))
             self.bus.log("info", "control", f"native UI interactive click: {label} on cell {cell} via {source} ({anchor[0]:.1f},{anchor[1]:.1f})")
             if may_open_menu:
                 await asyncio.sleep(.25)
@@ -19191,11 +21139,15 @@ class Hub:
         prepared = False
         goal = self._agent_goals.get(self.account_manager.active_account_id)
         fast_farming = bool(require_auto_enabled and goal and self._farming_action_job(goal) is not None)
+        choose_loot_challenge = (fast_farming and goal.job_spec.get("challenge_bonus") == "drop"
+                                 and goal.job_spec.get("challenge_selection") != "random")
         if require_auto_enabled:
             self._challenge_chooser_opened = False
             preparation_started = time.monotonic()
             try:
-                prepared = await asyncio.wait_for(self.prepare_fight_challenges(reward_only=fast_farming), timeout=25)
+                prepared = await asyncio.wait_for(
+                    self.prepare_fight_challenges(reward_only=fast_farming and not choose_loot_challenge,
+                                                  prefer_playable=choose_loot_challenge), timeout=25)
             except Exception as exc:
                 self.bus.log("warning", "combat", f"challenge preparation unavailable: {exc}")
                 prepared = self._challenge_chooser_opened
@@ -19210,7 +21162,8 @@ class Hub:
             await self._place_for_kiting()
         if fast_farming:
             key = self.cfg.get("keys", {}).get("ready", "f1")
-            for step in ("select first challenge", "ready"):
+            has_choice = bool((self._selected_result().get("fight") or {}).get("challenges"))
+            for step in (("ready",) if has_choice else ("select first challenge", "ready")):
                 fight = self._selected_result().get("fight") or {}
                 if not self._auto_fight.enabled or not fight.get("active") or fight.get("phase") != "placement":
                     return
@@ -19277,7 +21230,49 @@ class Hub:
             await asyncio.sleep(1.0)
         self.bus.log("info", "user", "fight placement: PRÊT pressed")
 
-    async def prepare_fight_challenges(self, *, reward_only: bool = False) -> bool:
+    def _placement_challenge_context(self, result: dict[str, Any]) -> dict[str, Any]:
+        fight = result.get("fight") or {}
+        terrain = result.get("terrain") or {}
+        rows = [row for row in fight.get("fighters") or () if row.get("cell") is not None
+                and row.get("alive") is not False]
+        character = result.get("character") or {}
+        actor_id = character.get("entity_id")
+        own = next((row for row in rows if row.get("id") == actor_id), None)
+        if (own is None or own.get("team") is None or not fight.get("map_confirmed")
+                or terrain.get("map_id") != fight.get("map_id") or not terrain.get("walkable_cells")):
+            return {}
+        opponents = [row for row in rows if row.get("team") is not None and row["team"] != own["team"]]
+        if not opponents or any(row.get("team") is None for row in rows):
+            return {}
+        phases = load_phases_config()
+        character_class = str(phases["fight"].get("character_class") or self.cfg.get("agent", {}).get("character_class", "cra"))
+        configured = models_for(phases, character_class)[1]
+        spells = live_spell_models(configured, result.get("spells") or [], result.get("shortcuts") or [],
+                                   native_spell_keys(phases))
+        spells = [spell for spell in spells if not spell.initial_cooldown]
+        grid = Grid.from_config(self.cfg.get("grid", {}))
+        fighters = []
+        for row in rows:
+            is_self = row is own
+            stats = dict(character.get("characteristics") or {}) if is_self else {}
+            stats.update(row.get("characteristics") or {})
+            fighters.append(TacticalFighter(str(row["id"]), row.get("name") or "",
+                "ally" if row["team"] == own["team"] else "enemy", is_self, row["cell"],
+                row.get("hp"), row.get("hp_max"), row.get("pa"), row.get("pm"), stats))
+        tactical = TacticalFightState(phase="placement", fighters=fighters,
+            blocked_cells=terrain.get("blocked") or [], los_blocked_cells=terrain.get("los_blocked"),
+            targetable_cells=list(set(terrain["walkable_cells"]) | {row["cell"] for row in rows}))
+        pa, pm = own.get("pa") or character.get("pa") or 0, own.get("pm") or character.get("pm") or 0
+        distances = [grid.distance(own["cell"], row["cell"]) for row in opponents]
+        return {
+            "standing_coverage": TurnSolver(grid, spells).standing_challenge_coverage(tactical, pa),
+            "enemy_count": len(opponents),
+            "enemy_can_reach": any(distance <= (row.get("pm") if type(row.get("pm")) is int else 3) + 1
+                                   for distance, row in zip(distances, opponents)),
+            "can_reach_enemy_cell": min(distances) <= pm,
+        }
+
+    async def prepare_fight_challenges(self, *, reward_only: bool = False, prefer_playable: bool = False) -> bool:
         """Select a visible challenge using OCR geometry and protocol proposals."""
         from .perception.challenge_controls import reward_control, choice_controls, choose_card, random_challenge_control
         controller = getattr(self.agent.ctl, "inner", self.agent.ctl)
@@ -19322,7 +21317,8 @@ class Hub:
             if control and control.get("selected") == reward:
                 self._farming_reward_verified[account_id] = reward
             return False
-        if goal and goal.job_kind == "farming" and goal.job_spec.get("challenge_selection", "random") == "random":
+        if (not prefer_playable and goal and goal.job_kind == "farming"
+                and goal.job_spec.get("challenge_selection", "random") == "random"):
             random_control = random_challenge_control(lines)
             if random_control is None:
                 self.bus.log("warning", "combat", "random challenge control not found; using normal challenge selection")
@@ -19369,13 +21365,17 @@ class Hub:
                 name = None
             enriched.append({**proposal, "name": name})
         displayed_reward = (control or {}).get("selected", "xp")
-        choice = choose_card(controls, enriched, displayed_reward)
+        placement = {}
+        if any(norm(item.get("name") or "") in {"statue", "intouchable", "conquerant"} for item in enriched):
+            placement = await asyncio.to_thread(self._placement_challenge_context, self._selected_result())
+        choice = choose_card(controls, enriched, displayed_reward, **placement)
         if choice is None:
             self.bus.log("warning", "combat", "challenge card bonuses do not match proposals; retaining default selection")
             return True
         index, challenge_id = choice
         self._combat_debug.record("challenge_choice", {"reward": displayed_reward, "proposals": enriched,
-                                                       "card_index": index, "challenge_id": challenge_id})
+                                                       "card_index": index, "challenge_id": challenge_id,
+                                                       "placement_context": placement})
         card = controls["cards"][index]
         check()
         await self.click_point(card["x"] / frame.scale, card["y"] / frame.scale, f"select challenge {challenge_id}")
@@ -19465,6 +21465,7 @@ class Hub:
             detail="waiting for placement / your first turn" if map_ready
             else "armed; waiting for the authoritative tactical-map packet before taking a turn",
         )
+        armed = self._auto_fight
         self._auto_fight_owner_profile = self._active_profile_id
         self._auto_fight_owner_account = self.account_manager.active_account_id
         # A previous fight may have ended on the same profile.  Its turn token
@@ -19478,11 +21479,15 @@ class Hub:
             try:
                 await self.semi_auto_fight(require_auto_enabled=True)
             except Exception as exc:
+                if self._auto_fight is not armed or not armed.enabled:
+                    return self.auto_fight_payload()
                 self._auto_fight.enabled = False
                 self._auto_fight.status = "error"
                 self._auto_fight.detail = f"fight preparation failed: {exc}"
                 self._send_network()
                 raise
+        if self._auto_fight is not armed or not armed.enabled:
+            return self.auto_fight_payload()
         # The first turn may have arrived while the placement clicks were
         # executing. Always inspect the newest snapshot after arming.
         self._schedule_auto_fight()
@@ -19534,6 +21539,25 @@ class Hub:
                       if actor.kind == "player" and actor.team != 1 and actor.alive]
         return candidates[0] if len(candidates) == 1 else None
 
+    @staticmethod
+    def _auto_fight_actor(state: WorldState, fight: dict) -> Actor | None:
+        actor_id = state.fight_actor_id
+        me = state.actors.get(actor_id)
+        if me is None or not me.alive:
+            return None
+        own_id = state.character.get("entity_id")
+        if own_id is None:
+            own = Hub._auto_fight_self(state)
+            return me if own is me else None
+        if actor_id == own_id:
+            return me
+        own = state.actors.get(own_id)
+        companion = next((row for row in fight.get("fighters") or () if row.get("id") == actor_id), {})
+        if (type(companion.get("companion_id")) is int and companion.get("owner_id") == own_id
+                and companion.get("alive") is not False and (own is None or own.team is None or own.team == me.team)):
+            return me
+        return None
+
     async def _advance_auto_fight(self) -> None:
         auto = self._auto_fight
         if not auto.enabled:
@@ -19581,44 +21605,56 @@ class Hub:
             self.bus.log("warn", "combat", f"auto-fight refused: fight map={fight_map_id}, terrain map={terrain_map_id}")
             self._send_network()
             return
-        me = self._auto_fight_self(state)
-        if me is None or me.cell is None:
-            auto.enabled, auto.status, auto.detail = False, "blocked", "could not identify your fighter from live fight data"
-            self._send_network()
-            return
         if state.fight_actor_id is None:
             auto.clear_plan()
             auto.status, auto.detail = "waiting", "waiting for a decoded current-turn actor"
             self._send_network()
             return
-        if state.fight_actor_id != me.id:
+        me = self._auto_fight_actor(state, fight_snapshot)
+        if me is None or me.cell is None:
             auto.clear_plan()
             auto.status, auto.detail = "waiting", "waiting for the other fighter's turn"
             self._send_network()
             return
-        # Never borrow a different character's bar after login/reconnect.
-        # Wait for actual learned spells and shortcut packets.
-        if not state.spells or not state.shortcuts:
-            auto.status, auto.detail = "waiting", "waiting for this character's learned spells and shortcut bar"
+        own_id = state.character.get("entity_id") or me.id
+        own_snapshot = next((f for f in fight_snapshot.get("fighters") or () if f.get("id") == me.id), {})
+        companion_id = own_snapshot.get("companion_id") if me.id != own_id else None
+        level = int(own_snapshot.get("level") or me.level or state.character.get("level") or 1)
+        phases = load_phases_config()
+        spell_keys = native_spell_keys(phases)
+        loadouts = result.get("fight_loadouts") or {}
+        loadout = loadouts.get(me.id, loadouts.get(str(me.id)))
+        if loadout:
+            spells = [{**spell, **self._game_data.spell_info(spell["spell_id"], spell["level"])}
+                      for spell in loadout["spells"]]
+            shortcuts = loadout["shortcuts"]
+        elif companion_id is not None:
+            spells, shortcuts = [], []
+        else:
+            spells, shortcuts = state.spells, state.shortcuts
+        if not spells or not shortcuts:
+            auto.status, auto.detail = "waiting", "waiting for the acting fighter's spells and shortcut bar"
             self._send_network()
             return
+        if auto.session_actor_id != me.id:
+            auto.session_actor_id = me.id
+            auto.session = auto.actor_sessions.get(me.id)
+            auto.spell_signature = None
         single_target_only = getattr(self, "_fight_single_target_only", False)
-        spell_signature = json.dumps({"spells": state.spells, "shortcuts": state.shortcuts,
+        spell_signature = json.dumps({"spells": spells, "shortcuts": shortcuts,
                                       "single_target_only": single_target_only}, sort_keys=True, default=str)
         if auto.session is None and auto.spell_signature == spell_signature and auto.status == "blocked":
             return
         if auto.session is None or auto.spell_signature != spell_signature:
-            phases = load_phases_config()
             character_class = str(phases["fight"].get("character_class") or self.cfg.get("agent", {}).get("character_class", "cra"))
-            _, configured = models_for(phases, character_class)
-            spell_keys = native_spell_keys(phases)
-            models = live_spell_models(configured, state.spells, state.shortcuts, spell_keys)
+            configured = [] if companion_id is not None else models_for(phases, character_class)[1]
+            models = live_spell_models(configured, spells, shortcuts, spell_keys)
             excluded_ids = {model.spell_id for model in models
                             if single_target_only and (model.zone.shape != "single" or model.survival_beacon)}
             models = [model for model in models if model.spell_id not in excluded_ids]
             modelled_ids = {model.spell_id for model in models if model.spell_id is not None}
-            live_by_id = {int(spell["spell_id"]): spell for spell in state.spells if spell.get("spell_id") is not None}
-            bar = [item for item in state.shortcuts if item.get("bar") == 1 and item.get("kind") == "spell"
+            live_by_id = {int(spell["spell_id"]): spell for spell in spells if spell.get("spell_id") is not None}
+            bar = [item for item in shortcuts if item.get("bar") == 1 and item.get("kind") == "spell"
                    and item.get("spell_id") is not None]
             auto.modelled_spells = [{"id": model.spell_id, "name": model.name, "key": model.key,
                                      "ap": model.pa, "range": model.targeting.max_range,
@@ -19635,7 +21671,7 @@ class Hub:
                                       for item in bar if int(item["spell_id"]) not in modelled_ids]
             self._combat_debug.record("spell_models", {"profile": self._active_profile_id,
                                       "modelled": auto.modelled_spells, "unmodelled": auto.unmodelled_spells})
-            if not models:
+            if not models and (getattr(self, "_fight_policy", "solver") != "rl" or single_target_only):
                 auto.spell_signature = spell_signature
                 auto.status, auto.detail = "blocked", "no usable bar spells have supported effect and targeting data"
                 self._send_network()
@@ -19646,7 +21682,8 @@ class Hub:
             if auto.session is None:
                 book = MonsterBook(attack_models=lambda monster_id, grade: monster_attack_models(
                     self._game_data.monster_spellbook(monster_id, grade)))
-                auto.session = FightSession(models, role, book=book, level=int(state.character.get("level") or 1))
+                auto.session = FightSession(models, role, book=book, level=level)
+                auto.actor_sessions[me.id] = auto.session
                 recent_events = result.get("fight_events") or []
                 boundary = max((index for index, event in enumerate(recent_events)
                                 if event.get("kind") == "fight_result"
@@ -19660,12 +21697,12 @@ class Hub:
                 auto.session.role = role
             auto.spell_signature = spell_signature
         token = (state.fight_turn, state.fight_actor_id)
-        own_snapshot = next((f for f in fight_snapshot.get("fighters") or [] if f.get("id") == me.id), {})
         if auto.turn_token != token:
             auto.turn_token = token
             auto.session.start_turn(own_snapshot.get("pa_current"), own_snapshot.get("pm_current"))
             auto.rl_actions, auto.rl_fallback = 0, None
             auto.missed_casts.clear()
+            auto.missed_moves.clear()
         if auto.session is None:
             return
         # Challenge packets describe actual selected challenges, never the
@@ -19687,6 +21724,8 @@ class Hub:
         auto.session.challenges = live_challenges
         auto.session.observed_used, auto.session.observed_used_fight = observed_spell_history(
             result.get("fight_events") or [], int(me.id), auto.session.spells)
+        auto.session.target_casts = confirmed_target_casts(
+            result.get("fight_events") or [], int(me.id), auto.session.native_cast_targets)
         auto.session.challenge_turn_start = observed_turn_start(result.get("fight_events") or [], int(me.id))
         auto.session.challenge_history = observed_challenge_history(result.get("fight_events") or [], int(me.id),
                                                                       Grid.from_config(self.cfg.get("grid", {})))
@@ -19712,7 +21751,7 @@ class Hub:
             is_enemy = not is_self and own_team is not None and fighter_team is not None and fighter_team != own_team
             hp = fighter.get("hp")
             hp_max = fighter.get("hp_max")
-            characteristics = dict(state.character.get("characteristics") or {}) if is_self else {}
+            characteristics = dict(state.character.get("characteristics") or {}) if actor_id == own_id else {}
             if not is_self and fighter.get("monster_id") is not None:
                 characteristics["monster_id"] = int(fighter["monster_id"])
                 if fighter.get("grade") is not None:
@@ -19724,7 +21763,9 @@ class Hub:
             if fighter.get("level") is not None:
                 characteristics["level"] = int(fighter["level"])
             tactical_team = "enemy" if is_enemy else ("unknown" if not is_self and fighter_team is None else "ally")
-            fighters.append(TacticalFighter(str(actor_id), fighter.get("name") or f"actor {actor_id}",
+            companion_name = (self._game_data.companion_name(fighter["companion_id"])
+                              if type(fighter.get("companion_id")) is int else None)
+            fighters.append(TacticalFighter(str(actor_id), fighter.get("name") or companion_name or f"actor {actor_id}",
                                             tactical_team, is_self, cell, hp, hp_max,
                                             fighter.get("pa"), fighter.get("pm"), characteristics))
         if not any(fighter.team == "enemy" and not fighter.is_self for fighter in fighters):
@@ -19737,8 +21778,8 @@ class Hub:
                                      los_blocked_cells=[cell.id for cell in state.cells.values() if cell.line_of_sight is False],
                                      targetable_cells=list({int(cell) for cell in known_cells} |
                                                            {fighter.cell for fighter in fighters if fighter.cell is not None}))
-        pa = me.metadata.get("pa", state.character.get("pa"))
-        pm = me.metadata.get("pm", state.character.get("pm"))
+        pa = own_snapshot.get("pa", state.character.get("pa") if me.id == own_id else None)
+        pm = own_snapshot.get("pm", state.character.get("pm") if me.id == own_id else None)
         if pa is None:
             pa = own_snapshot.get("pa_current")
         if pm is None:
@@ -19748,8 +21789,10 @@ class Hub:
             self._send_network()
             return
         grid = Grid.from_config(self.cfg.get("grid", {}))
+        gains = observed_turn_point_gains(result.get("fight_events") or [], int(me.id), int(state.fight_turn or 0))
         available_pa, available_pm = auto.session.remaining_points(int(pa), int(pm),
-            pa_current=own_snapshot.get("pa_current"), pm_current=own_snapshot.get("pm_current"))
+            pa_current=own_snapshot.get("pa_current"), pm_current=own_snapshot.get("pm_current"),
+            pa_gained=gains.get("pa", 0), pm_gained=gains.get("pm", 0))
         if (goal is not None and not auto.session.strategy.get("focus")
                 and (encounter := goal.job_spec.get("quest_fight_context"))):
             from .ganymede import guide_combat_rules
@@ -19759,7 +21802,7 @@ class Hub:
             position = (self._map_assets.position(source_map) or {}) if source_map else {}
             coords = (position.get("x"), position.get("y"))
             if (None not in coords and guide_context.get("quest_id") == encounter.get("quest_id")
-                    and encounter.get("character_id") == me.id
+                    and encounter.get("character_id") == own_id
                     and encounter.get("client_port") == (result.get("flow") or {}).get("client_port")):
                 rules = guide_combat_rules(guide_context.get("guide") or {},
                                             guide_context.get("quest_name") or "", coords)
@@ -19789,9 +21832,39 @@ class Hub:
         plan = None
         used_model = False
         worker_only_plans = []
+        battle_spells = keyed_bar_spells(spells, shortcuts, spell_keys)
+        if single_target_only:
+            allowed_spells = {spell.spell_id for spell in auto.session.spells}
+            battle_spells = [spell for spell in battle_spells if spell["spell_id"] in allowed_spells]
+        ranged = auto.session.role == "ranged"
+        position_only = ranged and not any(
+            not isinstance(spell.get("ap_cost"), int) or spell["ap_cost"] <= available_pa
+            for spell in battle_spells or spells if spell.get("available") is not False
+        )
+        profile = (self._active_profile_id, self.account_manager.active_account_id)
+        scope = (result.get("flow") or {}).get("client_port")
+
+        def board_is_current():
+            if (auto is not self._auto_fight or not auto.enabled
+                    or profile != (self._active_profile_id, self.account_manager.active_account_id)):
+                return False
+            current = self._selected_result()
+            live = current.get("fight") or {}
+            if (scope != (current.get("flow") or {}).get("client_port")
+                    or any(live.get(key) != fight_snapshot.get(key) for key in (
+                        "active", "phase", "turn", "actor_id", "map_id", "fighters", "dynamic_blocked"))
+                    or not self.action_status_payload()["idle"]):
+                self.loop.call_soon(self._schedule_auto_fight)
+                return False
+            return True
+
+        async def solver_plan(*, refused=None, refused_moves=None):
+            return await asyncio.to_thread(auto.session.plan, grid, tactical, available_pa, available_pm,
+                                           refused=set(auto.missed_casts) if refused is None else refused,
+                                           refused_moves=set(auto.missed_moves) if refused_moves is None else refused_moves,
+                                           position_only=position_only)
+
         if getattr(self, "_fight_policy", "solver") == "rl":
-            profile = (self._active_profile_id, self.account_manager.active_account_id)
-            scope = (result.get("flow") or {}).get("client_port")
             snapshot = None
 
             def refuse_model(action, reason):
@@ -19799,20 +21872,6 @@ class Hub:
                 self._combat_debug.record("rl_refusal", {"profile": profile[0], "turn": state.fight_turn,
                     "action": action, "reason": str(reason)})
                 self.bus.log("info", "combat", f"Trained model fallback for this turn: {reason}")
-
-            def board_is_current():
-                if (auto is not self._auto_fight or not auto.enabled
-                        or profile != (self._active_profile_id, self.account_manager.active_account_id)):
-                    return False
-                current = self._selected_result()
-                live = current.get("fight") or {}
-                if (scope != (current.get("flow") or {}).get("client_port")
-                        or any(live.get(key) != fight_snapshot.get(key) for key in (
-                            "active", "phase", "turn", "actor_id", "map_id", "fighters", "dynamic_blocked"))
-                        or not self.action_status_payload()["idle"]):
-                    self.loop.call_soon(self._schedule_auto_fight)
-                    return False
-                return True
 
             async def propose_model():
                 action = None
@@ -19822,10 +21881,12 @@ class Hub:
                     self._combat_debug.record("rl_decision", {"profile": profile[0], "snapshot": snapshot, "action": action})
                     if action.get("kind") == "cast" and (action.get("spell"), action.get("cell")) in auto.missed_casts:
                         raise ValueError("the client did not submit this spell and cell on this turn")
+                    if action.get("kind") == "move" and action.get("cell") in auto.missed_moves:
+                        raise ValueError("the client did not submit movement to this cell on this turn")
                     if (not single_target_only and not action.get("why") and action.get("kind") == "cast"
                             and all(spell.spell_id != action.get("spell_id") for spell in auto.session.spells)):
-                        keys = native_spell_keys(load_phases_config())
-                        candidate = worker_validated_cast(action, tactical, available_pa, state.spells, state.shortcuts, keys)
+                        candidate = worker_validated_cast(action, tactical, available_pa, spells, shortcuts, spell_keys,
+                                                          target_casts=auto.session.target_casts)
                         safe, reason = await check_plan(candidate, "rl_unmodelled_cast")
                         if safe is not True:
                             raise ValueError(reason or "the worker did not validate the cast")
@@ -19853,29 +21914,36 @@ class Hub:
                          or load_phases_config()["fight"].get("character_class", "cra"))
                 snapshot = policy_snapshot(tactical, fight_snapshot, auto.session, breed,
                                            available_pa, available_pm, known_cells, auto.rl_actions,
-                                           reachable_walks(grid, tactical, available_pm, known_cells),
-                                           spell_info=self._game_data.spell_info, live_spells=state.spells)
+                                           reachable_walks(grid, tactical, available_pm, known_cells) - auto.missed_moves,
+                                           spell_info=self._game_data.spell_info, live_spells=battle_spells,
+                                           character_id=own_id, character_level=state.character.get("level"),
+                                           character_spells=keyed_bar_spells(state.spells, state.shortcuts, spell_keys))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 refuse_model(None, exc)
                 self._combat_debug.record("rl_safety_check", {"profile": profile[0], "turn": state.fight_turn,
                     "source": "solver", "safe": None, "reason": str(exc)})
             if snapshot is not None:
-                if auto.rl_actions < 12:
-                    auto.rl_fallback = None
+                auto.rl_fallback = None
+                if auto.rl_actions < 12 and not position_only:
                     plan = await propose_model()
                     if not board_is_current():
                         return
                     used_model = plan is not None
+                    if ranged and available_pm > 0 and plan is not None and first_plan_action(plan)["kind"] == "end_turn":
+                        position_only = True
+                        plan, used_model = None, False
                 if plan is None:
-                    plan = (TurnPlan(None, why="Trained model action limit") if auto.rl_actions >= 12 else
-                            auto.session.plan(grid, tactical, available_pa, available_pm, refused=auto.missed_casts))
+                    plan = (TurnPlan(None, why="Trained model action limit")
+                            if auto.rl_actions >= 12 and not position_only else await solver_plan())
+                    if not board_is_current():
+                        return
                     safe, reason = await check_plan(plan, "solver")
                     if not board_is_current():
                         return
                     if safe is False:
                         rejected = first_plan_action(plan)
                         plan = None
-                        if auto.rl_actions < 12:
+                        if auto.rl_actions < 12 and not position_only:
                             alternative = await propose_model()
                             if not board_is_current():
                                 return
@@ -19892,9 +21960,10 @@ class Hub:
                         if plan is None and rejected["kind"] != "end_turn":
                             refused = auto.missed_casts | ({(rejected["spell"], rejected["cell"])}
                                                           if rejected["kind"] == "cast" else set())
-                            refused_moves = {rejected["cell"]} if rejected["kind"] == "move" else set()
-                            alternative = auto.session.plan(grid, tactical, available_pa, available_pm,
-                                                            refused=refused, refused_moves=refused_moves)
+                            refused_moves = auto.missed_moves | ({rejected["cell"]} if rejected["kind"] == "move" else set())
+                            alternative = await solver_plan(refused=refused, refused_moves=refused_moves)
+                            if not board_is_current():
+                                return
                             if first_plan_action(alternative) != rejected:
                                 alternative_safe, alternative_reason = await check_plan(alternative, "solver_alternative")
                                 if not board_is_current():
@@ -19921,10 +21990,13 @@ class Hub:
                 if used_model and first_plan_action(plan)["kind"] != "end_turn":
                     auto.rl_actions += 1
         if plan is None:
-            plan = auto.session.plan(grid, tactical, available_pa, available_pm, refused=auto.missed_casts)
+            plan = await solver_plan()
+            if not board_is_current():
+                return
+        refusal = None if used_model or getattr(self, "_fight_policy", "solver") != "rl" else auto.rl_fallback
         decision = {"decision_source": "rl" if used_model else "solver",
-                    "rl_refusal": None if used_model or getattr(self, "_fight_policy", "solver") != "rl"
-                    else auto.rl_fallback}
+                    "decided_by": "rl" if used_model else "rl_refused->solver" if refusal else "solver",
+                    "rl_refusal": refusal, "acting_id": me.id, "companion_id": companion_id}
         planning_ms = round((time.monotonic() - planning_started) * 1000, 1)
         names = {fighter.id: fighter.name for fighter in fighters}
         planned = []
@@ -19981,13 +22053,13 @@ class Hub:
                 return
             path = grid.path(int(me.cell), int(plan.move_to), tactical.blocked_cells, occupied)
             steps = len(path) - 1 if path is not None else 0
-            auto.session.record_move(steps)
             followup = ({"cell": int(plan.casts[0].target_cell), "target_id": plan.casts[0].target_id}
                         if plan.casts else None)
             self._queue_native_ui_action("fight_move", self.click_cell(plan.move_to, "auto-fight move"),
                                          "waiting for this fighter to reach the planned cell",
                                          {**decision, "fight_action": "move", "actor_id": me.id, "cell": int(plan.move_to),
                                           "preposition": followup})
+            auto.session.record_move(steps)
             auto.status, auto.detail = "waiting", f"waiting for Dofus to confirm movement to cell {plan.move_to}"
             await asyncio.sleep(0)  # dispatch input while the dashboard snapshot is being prepared
             self._send_network()
@@ -19995,28 +22067,60 @@ class Hub:
         if plan.casts:
             cast = plan.casts[0]
             caster = next((fighter for fighter in fighters if fighter.is_self), None)
-            if cast.target_cell not in tactical.targetable_cells:
-                auto.enabled, auto.status, auto.detail = False, "blocked", f"spell target cell {cast.target_cell} is outside the targetable fight terrain"
-                self._send_network()
-                return
             worker_validated = any(plan is candidate for candidate in worker_only_plans)
-            if caster is None or (not worker_validated and not live_cast_target_valid(grid, cast, caster, fighters)):
-                auto.enabled, auto.status, auto.detail = False, "blocked", "refused stale spell target; no live enemy occupies the planned target cell"
-                self.bus.log("warn", "combat", f"auto-fight refused stale spell target {cast.target_id}@{cast.target_cell}")
+            rejection = None
+            if cast.target_cell not in tactical.targetable_cells:
+                rejection = "cell is outside the targetable fight terrain"
+            elif caster is None or (not worker_validated and not live_cast_target_valid(grid, cast, caster, fighters)):
+                rejection = "the live spell target is invalid"
+            if rejection is not None:
+                failed_cast = (cast.spell.name, cast.target_cell)
+                if failed_cast in auto.missed_casts:
+                    auto.enabled, auto.status = False, "blocked"
+                else:
+                    auto.missed_casts.add(failed_cast)
+                    auto.status = "acting"
+                    self.loop.call_soon(self._schedule_auto_fight)
+                auto.detail = f"Refused {cast.spell.name} at cell {cast.target_cell}: {rejection}."
+                auto.clear_plan()
+                self._combat_debug.record("action_refused", {**decision, "turn": state.fight_turn,
+                    "action": first_plan_action(plan), "reason": rejection})
+                self.bus.log("warn", "combat", auto.detail)
                 self._send_network()
                 return
             followup = ({"cell": int(plan.casts[1].target_cell), "target_id": plan.casts[1].target_id}
                         if len(plan.casts) > 1 else
                         {"cell": int(plan.move_after), "target_id": None} if plan.move_after is not None else None)
             session = auto.session
+            center_target = next((f.id for f in fighters if f.cell == cast.target_cell), None)
+
+            def validate_cast_limit(fight: dict) -> None:
+                if own_team is not None and hits_friendly_damage_zone(grid, me.cell, cast.target_cell, cast.spell, (
+                    fighter.get("cell") for fighter in fight.get("fighters") or ()
+                    if fighter.get("team") == own_team and fighter.get("alive") is not False
+                    and (fighter.get("hp") is None or fighter["hp"] > 0)
+                )):
+                    raise StaleCombatCast(f"{cast.spell.name} would hit an ally at the live positions")
+                target = next((f.get("id") for f in fight.get("fighters") or ()
+                               if f.get("alive") is not False and f.get("cell") == cast.target_cell), None)
+                counts = confirmed_target_casts(fight.get("events") or [], int(me.id), session.native_cast_targets)
+                try:
+                    check_target_cast_limit(cast.spell, target, counts)
+                except ValueError as exc:
+                    raise StaleCombatCast(str(exc)) from exc
 
             async def dispatch_cast() -> None:
                 await self.cast_spell_key_native(cast.spell.key, cast.target_cell, cast.spell.name, cast.target_id,
-                    require_free_cell=cast.spell.survival_beacon, expected_turn=token, expected_caster_cell=me.cell)
+                    require_free_cell=cast.spell.survival_beacon, expected_turn=token, expected_caster_cell=me.cell,
+                    validate_cast_limit=validate_cast_limit)
 
-            def confirm_cast() -> None:
+            def confirm_cast(receipt: dict) -> None:
                 if auto.session is session and auto.turn_token == token:
-                    session.record_cast(cast.spell, cast.target_id, cast.target_cell)
+                    target = receipt.get("target_id")
+                    target = str(target) if target is not None else center_target
+                    if type(receipt.get("offset")) is int:
+                        session.native_cast_targets[receipt["offset"]] = target
+                    session.record_cast(cast.spell, target or "", cast.target_cell)
 
             self._queue_native_ui_action("fight_cast", dispatch_cast(),
                                          "waiting for the planned spell acknowledgement",
@@ -20037,10 +22141,10 @@ class Hub:
                 return
             path = grid.path(int(me.cell), int(plan.move_after), tactical.blocked_cells, occupied)
             steps = len(path) - 1 if path is not None else 0
-            auto.session.record_move(steps)
             self._queue_native_ui_action("fight_kite", self.click_cell(plan.move_after, "auto-fight keep distance"),
                                          "waiting for this fighter to reach the planned cell",
                                          {**decision, "fight_action": "move", "actor_id": me.id, "cell": int(plan.move_after)})
+            auto.session.record_move(steps)
             auto.status, auto.detail = "waiting", f"waiting for Dofus to confirm movement to cell {plan.move_after}"
             await asyncio.sleep(0)
             self._send_network()
@@ -20057,7 +22161,8 @@ class Hub:
     async def cast_spell_key_native(self, key: str, cell: int, name: str, target_id: str | None = None,
                                     *, require_free_cell: bool = False,
                                     expected_turn: tuple[int | None, int | None] | None = None,
-                                    expected_caster_cell: int | None = None) -> None:
+                                    expected_caster_cell: int | None = None,
+                                    validate_cast_limit: Callable[[dict], None] | None = None) -> None:
         """Cast an installed, verified spell model through its explicit bar key."""
         self._require_live_native_ui()
         action = spell_key_action(key, f"auto-fight select {name}")
@@ -20078,6 +22183,8 @@ class Hub:
             if require_free_cell and any(f.get("cell") == int(cell) and f.get("alive") is not False
                                          for f in fight.get("fighters") or ()):
                 raise StaleCombatCast("the summon cell became occupied before the spell click")
+            if validate_cast_limit is not None:
+                validate_cast_limit(fight)
         # Planning and dispatch both use the already reconciled fight roster.
         # Replaying older synchronization events here drops newer summons.
         verify_board(self._selected_result().get("fight") or {})
@@ -20101,7 +22208,7 @@ class Hub:
             def validate_live() -> None:
                 if (scope != (self._active_profile_id, self.account_manager.active_account_id)
                         or not self._auto_fight.enabled or pending_table.get(pending_key) is not pending_action):
-                    raise ValueError("combat was interrupted before the spell click")
+                    raise StaleCombatCast("the pending spell changed before the click")
                 current = self._profile_observations.get(scope[0]) if profile_scoped else self._selected_result()
                 fight = (current or {}).get("fight") or {}
                 verify_board(fight)
@@ -20774,7 +22881,7 @@ class Hub:
             if cell_state is not None and cell_state.movable is False:
                 raise ValueError("that map cell is blocked in the installed map asset")
             self._require_live_native_ui()
-            await self.click_cell(cell, f"move to map cell {cell}")
+            await self.click_cell(cell, f"move to map cell {cell}", try_visible_insets=True)
         elif t == "world.navigate":
             self.start_world_navigation(int(p.get("target_map_id")))
         elif t == "quest.next":
@@ -20917,6 +23024,7 @@ def create_app(mock: bool = False, controller: Any = None, llm: LLMClient | None
     hub = Hub(agent, slot, bus, agent_cfg, mock, llm)
     from .world.map_data import GameIconProvider
     icons = GameIconProvider(game_data=hub._game_data)
+    hub._bank_icon_png = lru_cache(maxsize=256)(icons.item_png)
     tasks: list[asyncio.Task] = []
 
     async def status_ticker() -> None:
@@ -21146,6 +23254,30 @@ def create_app(mock: bool = False, controller: Any = None, llm: LLMClient | None
                     "autopilot_coords": (pending.expected.get("client_travel") or {}).get("coords")}
         managed = hub._navigation_executor.status()
         return {"state": managed.get("state", "idle"), "target_map_id": managed.get("target_map_id")}
+
+    @app.get("/api/world/xp-bonuses")
+    async def world_xp_bonuses(min_level: int = 40, max_level: int = 80, include_dungeons: bool = False) -> dict:
+        if not 1 <= min_level <= max_level <= 200:
+            raise HTTPException(422, "Choose an ordered level range between 1 and 200")
+        snapshot = hub._selected_result()
+        bonuses = snapshot.get("zone_bonuses")
+        if not bonuses or (hub._active_profile_id is not None and snapshot.get("profile_id") != hub._active_profile_id):
+            return {"observed": False, "observed_at": None, "zones": [], "candidates": []}
+        zones = await asyncio.to_thread(hub._game_data.rank_zone_bonuses, bonuses["modifiers"],
+                                        min_level, max_level, include_dungeons)
+        character = snapshot.get("character") or {}
+        level = character.get("level")
+        candidates = []
+        if type(level) is int and level > 0:
+            boosted = [zone for zone in zones if not zone["dungeon"] and zone["bonus_percent"] > 0]
+            sightings = await asyncio.to_thread(hub._map_observation_store.xp_pack_sightings,
+                [zone["subarea_id"] for zone in boosted], level, character.get("server_id"))
+            candidates = sorted(
+                ({**zone, **sightings[zone["subarea_id"]]} for zone in boosted if zone["subarea_id"] in sightings),
+                key=lambda zone: (-zone["bonus_percent"], -zone["observed_maps"], zone["subarea_id"]),
+            )[:5]
+        return {"observed": True, "observed_at": bonuses.get("observed_at"),
+                "profile_id": snapshot.get("profile_id"), "zones": zones, "candidates": candidates}
 
     @app.get("/api/map-atlas")
     async def map_atlas(area: str | None = None, query: str | None = None) -> dict:
@@ -21559,7 +23691,8 @@ def create_app(mock: bool = False, controller: Any = None, llm: LLMClient | None
             return await hub.start_workflow(str(payload.get("title") or ""), payload.get("steps"),
                                             bank_at_pods=payload.get("bank_at_pods"),
                                             use_bank_for_crafts=payload.get("use_bank_for_crafts", False),
-                                            duration_minutes=payload.get("duration_minutes"))
+                                            duration_minutes=payload.get("duration_minutes"),
+                                            then_professions=payload.get("then_professions"))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -21579,6 +23712,30 @@ def create_app(mock: bool = False, controller: Any = None, llm: LLMClient | None
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.get("/api/agent/professions/guide")
+    async def professions_guide_status() -> dict:
+        from .world.profession_guide_api import guide_catalog, profession_guide_status
+
+        result = hub._selected_result()
+        catalog = await asyncio.to_thread(guide_catalog, hub._game_data)
+        return profession_guide_status(catalog, result)
+
+    @app.post("/api/agent/professions/guide")
+    async def make_professions_guide(payload: dict[str, Any] = Body(...)) -> dict:
+        from .world.profession_guide_api import build_profession_guide, guide_catalog
+
+        try:
+            targets = profession_targets(payload.get("targets"))
+            result = hub._selected_result()
+            character_id = (result.get("character") or {}).get("entity_id")
+            if character_id is None or str(character_id) != payload.get("character_id"):
+                raise ValueError("The selected Dofus character changed. Refresh its levels and try again.")
+            catalog = await asyncio.to_thread(guide_catalog, hub._game_data)
+            return await asyncio.to_thread(build_profession_guide, catalog, result, targets,
+                                           working_pods=payload.get("working_pods"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.post("/api/agent/goal")
     async def start_agent_goal(payload: dict[str, Any] = Body(...)) -> dict:
         try:
@@ -21590,6 +23747,13 @@ def create_app(mock: bool = False, controller: Any = None, llm: LLMClient | None
     async def start_farming_contract(payload: dict[str, Any] = Body(...)) -> dict:
         try:
             return await hub.start_farming_contract(payload)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.put("/api/agent/farming/priority-monsters")
+    async def set_farming_priority_monsters(payload: dict[str, Any] = Body(...)) -> dict:
+        try:
+            return hub.set_farming_priority_monsters(payload.get("goal"), payload.get("names"))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -21632,7 +23796,9 @@ def create_app(mock: bool = False, controller: Any = None, llm: LLMClient | None
     @app.post("/api/agent/goal/resume")
     async def resume_agent_goal(payload: dict[str, Any] | None = Body(default=None)) -> dict:
         try:
-            return await hub.resume_agent_goal(bank_at_pods=(payload or {}).get("bank_at_pods"))
+            options = payload or {}
+            return await hub.resume_agent_goal(bank_at_pods=options.get("bank_at_pods"),
+                                               retry_drop_matchup=options.get("retry_drop_matchup"))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 
+from ..textnorm import norm
 from .inventory_stock import ingredient_stock
 
 ASTRUB_BANK_MAP = 192415750
@@ -13,6 +14,10 @@ INCARNAM_EXIT_MAP = 153880835
 ASTRUB_PORTAL_MAP = 192416776
 AUTOMATIC_BANK_PODS_LIMIT = 95
 AUTOMATIC_BANK_UNLOAD_TO = 50
+
+
+class BankStackNotVerified(ValueError):
+    """A transfer was rejected before sending any item movement."""
 
 
 def astrub_bank_itinerary(route_provider, origin_map, origin_zone, *, from_incarnam):
@@ -111,6 +116,28 @@ def pods_threshold_reached(inventory, threshold):
             and used * 100 >= threshold * maximum)
 
 
+def profession_unload_threshold(inventory, step, trigger, fallback, item_info):
+    """Make room for at least one full remaining material target."""
+    if step.get("type") == "craft":
+        return trigger
+    maximum = inventory.get("weight_max")
+    if step.get("type") not in {"gather", "hunt"} or type(maximum) is not int or maximum <= 0:
+        return fallback
+    stock = ingredient_stock(inventory)
+    targets = step["items"] if step["type"] == "gather" else [step]
+    required = 0
+    for item in targets:
+        gid = item["item_id"]
+        missing = max(0, item["quantity"] - stock.get(gid, 0))
+        weight = item_info(gid).get("weight")
+        if missing and (type(weight) is not int or weight < 0):
+            return fallback
+        if missing:
+            required = max(required, missing * weight)
+    headroom = (required * 100 + maximum - 1) // maximum + 2
+    return max(fallback, trigger - headroom)
+
+
 def automatic_bank_needed(inventory):
     used, maximum = inventory.get("weight"), inventory.get("weight_max")
     return (inventory.get("observed") is True
@@ -170,7 +197,9 @@ def bank_candidates(trip, inventory, storage, item_info):
             {**item, "quantity": max(0, item["quantity"] - confirmed[item["item_id"]])}
             for item in policy["items"]
         ]}
-    return bank_deposits(inventory, policy, {int(gid): qty for gid, qty in trip["reserved"].items()})
+    skipped_stacks = set(trip.get("unverified_stacks") or ())
+    return [row for row in bank_deposits(inventory, policy, {int(gid): qty for gid, qty in trip["reserved"].items()})
+            if row["uid"] not in skipped_stacks]
 
 
 def bank_deposits(inventory, step, reserved):
@@ -205,6 +234,16 @@ def bank_deposits(inventory, step, reserved):
     return sorted(deposits, key=lambda row: (row["pods_freed"] is None, -(row["pods_freed"] or 0), row["uid"]))
 
 
+def visible_bank_batch(candidates, inventory):
+    """Propose full stacks in the first eight rows of the unsorted bag."""
+    bag = [row for row in inventory.get("objects") or () if row.get("position") == 63]
+    names = Counter(norm(str(row.get("name") or "")) for row in bag)
+    positions = {row["uid"]: index for index, row in enumerate(reversed(bag[-40:]))}
+    return [{**row, "slot_index": positions[row["uid"]]} for row in candidates
+            if row["uid"] in positions and row["quantity"] == row["stack_quantity"]
+            and row.get("name") and names[norm(row["name"])] == 1][:8]
+
+
 def bank_transfer_checkpoint(transfer, inventory, storage, *, direction):
     """Capture both quantities before issuing exactly one native transfer."""
     stock = bank_stock(storage)
@@ -228,13 +267,17 @@ def bank_transfer_checkpoint(transfer, inventory, storage, *, direction):
             "bank_opened_offset": storage["opened_offset"], "bank_item_offset": storage["last_item_offset"]}
 
 
-def bank_transfer_confirmed(checkpoint, inventory, storage):
-    """A fresh same-session storage update and both quantity deltas are required."""
+def bank_transfer_confirmed(checkpoint, inventory, storage, *, reopened=False):
+    """Require both quantity deltas and fresh storage evidence."""
     stock = bank_stock(storage)
-    if (stock is None or inventory.get("observed") is not True
-            or storage.get("opened_offset") != checkpoint["bank_opened_offset"]
-            or storage.get("last_item_offset", -1) <= checkpoint["bank_item_offset"]):
+    if stock is None or inventory.get("observed") is not True:
         return False
+    if not reopened and (storage.get("opened_offset") != checkpoint["bank_opened_offset"]
+                         or storage.get("last_item_offset", -1) <= checkpoint["bank_item_offset"]):
+        return False
+    if "items" in checkpoint:
+        return bool(checkpoint["items"]) and all(bank_transfer_confirmed(item, inventory, storage, reopened=reopened)
+                                                 for item in checkpoint["items"])
     gid = checkpoint["item_id"]
     delta = checkpoint["quantity"] * (1 if checkpoint["direction"] == "deposit" else -1)
     return (stock.get(gid, 0) == checkpoint["bank_before"] + delta

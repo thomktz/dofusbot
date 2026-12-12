@@ -27,7 +27,7 @@ def make_workflow(title: str, steps: Any, *, bank_at_pods=None, use_bank_for_cra
         if not isinstance(raw, dict):
             raise ValueError(f"step {index + 1} must be an object")
         kind = raw.get("type")
-        if kind not in {"gather", "hunt", "craft", "bank", "withdraw", "mixed"}:
+        if kind not in {"gather", "hunt", "craft", "bank", "withdraw", "mixed", "forgemage", "forgemage_train"}:
             raise ValueError(f"step {index + 1} has an unknown type")
         step = {"id": index + 1, "type": kind, "status": "pending"}
         if kind in {"gather", "bank", "withdraw"}:
@@ -52,6 +52,14 @@ def make_workflow(title: str, steps: Any, *, bank_at_pods=None, use_bank_for_cra
             step["quantity"] = _positive(raw.get("quantity"), "quantity")
             if kind == "craft":
                 step["crafted"] = 0
+        elif kind == "forgemage":
+            for key in ("item_id", "rune_id", "skill_id", "workshop_map_id"):
+                step[key] = _positive(raw.get(key), key)
+        elif kind == "forgemage_train":
+            for key in ("skill_id", "workshop_map_id", "target_level"):
+                step[key] = _positive(raw.get(key), key)
+            if step["target_level"] > 200:
+                raise ValueError("the maximum profession level is 200")
         elif kind == "mixed":
             if "resource_ids" in raw:
                 ids = raw["resource_ids"]
@@ -104,6 +112,10 @@ def next_work_step(workflow: dict[str, Any], inventory: dict[str, Any]) -> dict[
             step["progress"] = {"crafted": int(step.get("crafted") or 0), "quantity": step["quantity"]}
             if step.get("xp"):
                 step["progress"]["xp"] = dict(step["xp"])
+        elif step["type"] == "forgemage":
+            complete = bool(step.get("receipt"))
+        elif step["type"] == "forgemage_train":
+            complete = step.get("level", 0) >= step["target_level"]
         elif step["type"] == "mixed":
             used, maximum = inventory.get("weight"), inventory.get("weight_max")
             if not isinstance(used, (int, float)) or not isinstance(maximum, (int, float)) or maximum <= 0:

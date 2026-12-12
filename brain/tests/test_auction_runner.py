@@ -351,3 +351,172 @@ def test_auction_purchase_checks_exact_single_item_and_cumulative_budget():
         purchase_confirmation(lines, "Baguette Rikiki")
     lines[4] = line("Prix total", 425, 460, 74)
     assert purchase_confirmation(lines, "Baguette Rikiki", 10) == (2272, (595, 495))
+
+
+def test_quest_procurement_routes_each_item_category_to_its_matching_auction():
+    import asyncio
+    from types import SimpleNamespace
+    from dofus_brain.server import Hub
+    from dofus_brain.world.goal_runner import AgentGoalRun
+
+    hub = object.__new__(Hub)
+    dispatched = []
+    hub.execute_agent_intent = lambda action, args, reason: dispatched.append((action, args)) or {"sent": True}
+    hub._remember_goal_route = lambda *_args: None
+    catalog = {15: {"name": "Brew", "category_id": 1}, 18: {"name": "Ore", "category_id": 2}}
+    hub._game_data = SimpleNamespace(item_info=catalog.__getitem__)
+    snapshot = {"map_id": 42, "inventory": {"observed": True}}
+    run = AgentGoalRun(0, "Deliver the materials", job_kind="questing")
+    scope = {"quest_id": 90, "step_id": 91}
+    assert asyncio.run(hub._advance_quest_resource_purchase(
+        run, snapshot, [{"item_id": 15, "missing": 1}], scope))
+    assert run.job_spec["quest_resource_purchase"]["map_id"] == 191102976
+    assert asyncio.run(hub._advance_quest_resource_purchase(
+        run, snapshot, [{"item_id": 18, "missing": 2}], scope))
+    assert run.job_spec["quest_resource_purchase"]["map_id"] == 191104004
+    assert dispatched == [("navigate_to_map", {"map_id": 191102976}), ("navigate_to_map", {"map_id": 191104004})]
+
+
+def test_auction_purchase_verifies_a_wrapped_name_beside_the_lot_count():
+    from dofus_brain.world.auction_purchase import purchase_confirmation
+
+    lines = [
+        OcrLine("Acheter", (510, 386, 566, 397)),
+        OcrLine("Minuscule Extrait de", (454, 412, 569, 422)),
+        OcrLine("Maturité", (454, 425, 504, 435)),
+        OcrLine("x10", (622, 418, 642, 428)),
+        OcrLine("Prix unitaire", (424, 448, 490, 458)),
+        OcrLine("1 880 K", (611, 448, 654, 458)),
+        OcrLine("Prix total", (424, 465, 480, 475)),
+        OcrLine("18 800 K", (606, 465, 654, 475)),
+        OcrLine("Annuler", (465, 498, 507, 508)),
+        OcrLine("Confirmer", (570, 498, 622, 508)),
+    ]
+    assert purchase_confirmation(lines, "Minuscule Extrait de Maturité", 10) == (18800, (596, 503))
+    with pytest.raises(ValueError, match="exact item"):
+        purchase_confirmation(lines, "Minuscule Extrait de perte de Sérénité", 10)
+
+
+def test_quest_procurement_avoids_astrub_for_items_over_the_market_cap():
+    from dofus_brain.world.auction_purchase import quest_auction_board
+
+    item = {"category_id": 1, "level": 140}
+    assert quest_auction_board(item, "Île d'Otomaï") == (154641, 515297, 315)
+    assert quest_auction_board(item, "Astrub") == (212600839, None, 315)
+
+
+def test_quest_procurement_reads_purchase_baseline_from_the_live_bag():
+    import asyncio
+    from types import SimpleNamespace
+
+    from dofus_brain.server import Hub
+    from dofus_brain.world.goal_runner import AgentGoalRun
+
+    hub = object.__new__(Hub)
+    hub._game_data = SimpleNamespace(item_info=lambda gid: {"name": "Key", "level": 1, "type_id": 84, "category_id": 2})
+    result = {"map_id": 191104004, "inventory": {"observed": True, "objects": [{"gid": 17, "quantity": 3}]},
+              "market": {"house_open": True, "mode": "buy", "allowed_types": [84]}}
+    queued = []
+
+    def queue(action, operation, reason, expected):
+        queued.append((action, expected))
+        operation.close()
+
+    hub._queue_native_ui_action = queue
+    run = AgentGoalRun(0, "Enter dungeon", job_kind="questing")
+    assert asyncio.run(hub._advance_quest_resource_purchase(
+        run, result, [{"item_id": 17, "missing": 1}], {"quest_id": 1, "step_id": 2}))
+    assert run.job_spec["quest_resource_purchase"]["stock_before"] == 3
+    assert queued == [("auction_buy_item", {"purchase_item_id": 17, "purchase_target_quantity": 4})]
+
+
+def test_quest_procurement_prefers_a_specialty_market_to_an_item_category():
+    from dofus_brain.world.auction_purchase import quest_auction_board
+
+    assert quest_auction_board({"type_id": 326, "category_id": 2, "level": 5}, "Île d'Otomaï") == (73532928, None, 319)
+    assert quest_auction_board({"type_id": 95, "category_id": 2, "level": 1}, "Île d'Otomaï") == (155155, 515298, 313)
+
+
+def test_rune_procurement_uses_reachable_installed_specialty_market():
+    from types import SimpleNamespace
+
+    from dofus_brain.server import Hub
+
+    hub = object.__new__(Hub)
+    tables = {"interactives": {318: {"nameId": 11}},
+              "hints": {1: {"nameId": 11, "realMapId": 0, "mapId": 101},
+                        2: {"nameId": 11, "realMapId": 202, "mapId": 102},
+                        3: {"nameId": 12, "realMapId": 0, "mapId": 103}}}
+    hub._game_data = SimpleNamespace(_table=tables.__getitem__,
+                                     _texts=lambda: {11: "Hôtel de vente des runes", 12: "Hôtel de vente des ressources"})
+    hub.world_route_payload = lambda mid, result: {"found": True, "hops": mid,
+                                                   "execution": {"ready": mid == 202}}
+    assert hub._rune_auction_board({"map_id": 100}) == (202, None, 318)
+
+
+def test_missing_delivery_marker_uses_the_delivery_npc_area_even_after_leaving_it():
+    from types import SimpleNamespace
+
+    from dofus_brain.server import Hub
+    from dofus_brain.world.auction_purchase import quest_auction_board
+
+    hub = object.__new__(Hub)
+    positions = {100: {"sub_area_id": 1}, 101: {"sub_area_id": 2}, 200: {"sub_area_id": 3}}
+    areas = {1: "Île d'Otomaï", 2: "Île d'Otomaï", 3: "Astrub"}
+    sightings = {60: [{"map_id": 100}, {"map_id": 101}], 61: [{"map_id": 200}]}
+    hub._map_assets = SimpleNamespace(position=positions.get)
+    hub._game_data = SimpleNamespace(subarea_info=lambda n: {"area_name": areas[n]})
+    hub._map_observation_store = SimpleNamespace(npc_locations=lambda n: sightings.get(n, []))
+    result = {"map_position": {"area_name": "Sufokia"}}
+    item = {"category_id": 2, "level": 1}
+    for npc_id, expected in ((60, 155155), (61, 191104004)):
+        area = hub._quest_purchase_delivery_area({"map_id": 0, "npc_id": npc_id}, result)
+        assert quest_auction_board(item, area)[0] == expected
+
+
+def test_auction_search_uses_item_level_to_find_exact_row_beneath_duplicate_names():
+    from dofus_brain.world.auction_purchase import search_result_point
+
+    lines = [OcrLine("Nom", (351, 162, 376, 172)),
+             OcrLine("Niveau", (460, 161, 496, 172)),
+             OcrLine("Chanvre", (641, 179, 686, 192)),  # Hover tooltip outside the result columns.
+             OcrLine("Chanvre", (353, 184, 392, 194)),
+             OcrLine("140", (468, 189, 488, 200)),
+             OcrLine("Chanvre", (354, 217, 392, 228)),  # First line of a different resource.
+             OcrLine("70", (469, 227, 484, 238))]
+    assert search_result_point(lines, "Chanvre", level=140) == (372.5, 189.0)
+    with pytest.raises(ValueError, match="no unique auction search result"):
+        search_result_point(lines, "Chanvre", level=100)
+
+
+def test_auction_listing_title_recheck_keeps_exact_identity():
+    from dofus_brain.world.auction_purchase import (
+        UnverifiedListingTitle, cheapest_listing_quote, listing_title_bounds,
+    )
+
+    name = "Clef de l'Arche d'Otomaï"
+    lines = [
+        OcrLine(name, (901, 409, 1143, 433), 1.0),  # Search field, outside the listing.
+        OcrLine(name + "l", (241, 935, 550, 962), 0.5),
+        OcrLine("Niv. 70 • Clef", (241, 969, 396, 993), 1.0),
+        OcrLine("Lot -", (204, 1106, 268, 1130), 1.0),
+        OcrLine("Prix", (486, 1106, 533, 1130), 1.0),
+        OcrLine("1", (231, 1154, 242, 1176), 1.0),
+        OcrLine("1 341", (483, 1154, 535, 1176), 1.0),
+        OcrLine("Acheter", (568, 1154, 635, 1176), 1.0),
+    ]
+    assert listing_title_bounds(lines, 2306, 1918) == (217, 897, 1056, 969)
+    with pytest.raises(UnverifiedListingTitle):
+        cheapest_listing_quote(lines, name, resource=True)
+    title = [OcrLine(name, (23, 38, 332, 64), 1.0)]
+    assert cheapest_listing_quote(lines, name, resource=True, title_lines=title) == (
+        (601.5, 1165.0), 1, 1341,
+    )
+    clipped = [OcrLine("Clef de l'Arche d'...", (23, 38, 200, 64), 1.0)]
+    with pytest.raises(UnverifiedListingTitle):
+        cheapest_listing_quote(lines, name, resource=True, title_lines=clipped)
+    assert cheapest_listing_quote(lines, name, resource=True, title_lines=clipped, confirmed_item=True) == (
+        (601.5, 1165.0), 1, 1341,
+    )
+    with pytest.raises(UnverifiedListingTitle):
+        cheapest_listing_quote(lines, "Clef du Donjon des Tofus", resource=True, title_lines=title)

@@ -35,6 +35,21 @@ def workflow_craft_job(step, recipe, result):
             "stage": "new", "workflow_step_id": step["id"]}
 
 
+def closed_workflow_craft_confirmed(job, inventory):
+    """Reconcile a submitted one-unit craft after a workshop disconnect."""
+    snapshot = job.get("inventory_before")
+    if job.get("stage") != "crafting" or not isinstance(snapshot, dict) or inventory.get("observed") is not True:
+        return False
+    ingredients = recipe_ingredients(job)
+    if not ingredients:
+        return False
+    current = ingredient_stock(inventory)
+    item = job["item_id"]
+    return (current.get(item, 0) == snapshot.get(str(item), 0) + 1
+            and all(current.get(gid, 0) == snapshot.get(str(gid), 0) - quantity
+                    for gid, quantity in ingredients.items()))
+
+
 def craft_objective_confirmed(waiting: dict[str, Any], quests: dict[str, Any], inventory: dict | None = None) -> bool:
     """Confirm a quest update or the inventory output of a delivery prerequisite."""
     item_id = waiting.get("delivery_item_id")

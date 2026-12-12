@@ -53,6 +53,22 @@ def test_dungeon_objective_routes_to_entrance_and_confirms_a_saved_room(objectiv
     assert hub._advance_quest_dungeon(run, {}, state, {"character": {"level": 45}})
     assert actions[-1] == ("choose_dialogue_reply", {"reply_id": 80})
 
+    dialog["current"] = {"options": [{"reply_id": 79, "text": "Continuer la discussion."}]}
+    assert hub._advance_quest_dungeon(run, {}, state, {"character": {"level": 45}})
+    assert actions[-1] == ("choose_dialogue_reply", {"reply_id": 79})
+
+    dialog["current"] = {"options": [{"reply_id": 83, "text": "Poser une question sur le donjon."}]}
+    assert not hub._advance_quest_dungeon(run, {}, state, {"character": {"level": 45}})
+    assert actions[-1] == ("choose_dialogue_reply", {"reply_id": 79})
+
+    dialog["current"] = {"text": "Veux-tu vraiment utiliser une clef pour entrer ?", "options": [
+        {"reply_id": 84, "text": "Oui."}, {"reply_id": 85, "text": "Non."},
+    ]}
+    assert hub._advance_quest_dungeon(run, {}, state, {"character": {"level": 45}})
+    assert actions[-1] == ("choose_dialogue_reply", {"reply_id": 84})
+    dialog["current"]["text"] = "Veux-tu vraiment abandonner ta progression ?"
+    assert not hub._advance_quest_dungeon(run, {}, state, {"character": {"level": 45}})
+
     dialog["current"] = {"options": [
         {"reply_id": 81, "text": "Confirmer l’utilisation d’une clef."},
         {"reply_id": 82, "text": "Ne pas utiliser de clef."},
@@ -459,6 +475,62 @@ def test_quest_hunt_accepts_parallel_live_counters_without_widening_encounters()
     ]}
     assert [t["monster_id"] for t in quest_kill_targets(quest, str)] == [96]
     assert [t["monster_id"] for t in quest_kill_targets(quest, str, include_parallel=True)] == [96, 64]
+    same_hunt = [{**objective(1057), "type_id": 6}, {**objective(1058), "type_id": 6},
+                 {**objective(1059, map_id=22), "type_id": 6}]
+    parallel = quest_kill_targets({"objectives": same_hunt[:1], "all_objectives": same_hunt},
+                                  str, include_parallel=True)
+    assert [t["monster_id"] for t in parallel] == [1057, 1058]
+    assert all(t["single_fight"] for t in parallel)
+
+
+def test_guide_dungeon_hunt_uses_verified_dungeon_and_key_before_routing():
+    import asyncio
+    from types import SimpleNamespace
+
+    from dofus_brain.server import Hub
+    from dofus_brain.world.goal_runner import AgentGoalRun
+    from dofus_brain.world.state import WorldState
+
+    goal = AgentGoalRun(0, "Hunt in the dungeon", job_kind="questing")
+    goal.job_spec["guide_context"] = {"quest_id": 45, "guide": {"route": [
+        {"instructions": [{"text": "Entrez dans la Cale."}]},
+    ]}}
+    hub = object.__new__(Hub)
+    target = {"objective_id": 1, "type_id": 6, "protocol_observed": True,
+              "parameters": {"parameter0": 7, "parameter1": 1}}
+    quest = {"quest_id": 45, "step_id": 91, "objectives": [target]}
+    dungeon = {"id": 8, "name": "Cale", "entrance": 42, "rooms": [55], "min_level": 60,
+               "keys": [{"id": 17, "quantity": 1}]}
+    hub._quest_executor = SimpleNamespace(preferred_quest=lambda plan: quest)
+    hub._game_data = SimpleNamespace(monster_name=lambda ident: "Pirate",
+                                    dungeon_named=lambda name: dungeon if name == "cale" else None,
+                                    monster_habitats=lambda name: {"habitats": [{"map_ids": [55]}]},
+                                    dungeon_room_maps=lambda: {55},
+                                    subarea_info=lambda sid: {"subarea_name": "Arche"})
+    hub._map_observation_store = SimpleNamespace(monster_counts=lambda *a, **k: {})
+    hub._map_assets = SimpleNamespace(position=lambda mid: {"sub_area_id": 88})
+    state = WorldState.empty()
+    state.map_id = 1
+    state.character = {"level": 84}
+    purchases = []
+
+    async def buy(run, result, missing, scope):
+        purchases.append((missing, scope))
+        return True
+
+    hub._advance_quest_resource_purchase = buy
+    assert asyncio.run(hub._prepare_guide_dungeon_hunt(goal, {}, state, {}, None))
+    assert purchases == [([{"item_id": 17, "missing": 1}], {"quest_id": 45, "step_id": 91, "map_id": 42})]
+    state.inventory = {"objects": [{"gid": 17, "quantity": 1}]}
+    assert not asyncio.run(hub._prepare_guide_dungeon_hunt(goal, {}, state, {}, None))
+    assert goal.job_spec["quest_dungeon"]["hunt_objectives"] == [1]
+    assert goal.job_spec["quest_dungeon"]["entrance"] == 42
+
+    hub._map_observation_store.monster_counts = lambda *a, **k: {1: 2, 55: 10}
+    assert not asyncio.run(hub._prepare_guide_dungeon_hunt(goal, {}, state, {}, None))
+    assert "quest_dungeon" not in goal.job_spec
+    assert goal.job_spec["quest_subgoal"]["habitat_map_ids"] == [1]
+    assert goal.job_spec["quest_subgoal"]["quest_kill_targets"][0]["monster_id"] == 7
 
 
 def test_success_route_prioritizes_ranked_live_objective_not_first_active_quest():

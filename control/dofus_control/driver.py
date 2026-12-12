@@ -5,6 +5,7 @@ real cursor is still where we put it (protocol §4 user-movement trigger).
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Callable
 
@@ -48,10 +49,13 @@ class InputDriver:
         self.ks.check_user_mouse(self.b.mouse_position())
         self.ks.check()
 
-    def _post_mouse(self, kind: str, x: float, y: float, button: str = "left", click_state: int = 1) -> None:
+    def _post_mouse(self, kind: str, x: float, y: float, button: str = "left", click_state: int = 1, *, flags: int = 0) -> None:
         self._guard_mouse()
         self.ks.set_expected_mouse((x, y))
-        self.b.post_mouse(kind, x, y, button, click_state)
+        if flags:
+            self.b.post_mouse(kind, x, y, button, click_state, flags=flags)
+        else:
+            self.b.post_mouse(kind, x, y, button, click_state)
 
     def move_to(self, x: float, y: float, drag_button: str | None = None, overshoot: bool = True) -> None:
         start = self.b.mouse_position()
@@ -64,7 +68,7 @@ class InputDriver:
 
     # -- actions (screen points) ------------------------------------------------------
     def click(self, x: float, y: float, button: str = "left", double: bool = False,
-              before_press: Callable[[], None] | None = None) -> None:
+              before_press: Callable[[], None] | None = None, *, flags: int = 0) -> None:
         started = time.perf_counter()
         self.move_to(x, y)
         moved = time.perf_counter()
@@ -74,9 +78,9 @@ class InputDriver:
             before_press()
         clicks = 2 if double else 1
         for n in range(1, clicks + 1):
-            self._post_mouse("down", x, y, button, n)
+            self._post_mouse("down", x, y, button, n, flags=flags)
             self.sleep_ms(self.p.hold())
-            self._post_mouse("up", x, y, button, n)
+            self._post_mouse("up", x, y, button, n, flags=flags)
             if n < clicks:
                 self.sleep_ms(self.p.double_click_gap())
         finished = time.perf_counter()
@@ -86,6 +90,25 @@ class InputDriver:
 
     def move(self, x: float, y: float) -> None:
         self.move_to(x, y)
+
+    def modified_click(self, x: float, y: float, button: str, double: bool, modifiers) -> None:
+        flags = 0
+        pressed = []
+        try:
+            for mod in modifiers:
+                self.ks.check()
+                flags |= MODIFIER_FLAGS[mod]
+                self.b.post_key(MODIFIER_KEYCODES[mod], True, flags)
+                pressed.append(mod)
+            # UI toolkits can sample modifiers on a separate frame from
+            # pointer events. Give them time to observe both input states.
+            self.sleep_ms(100)
+            self.click(x, y, button, double, flags=flags)
+            self.sleep_ms(100)
+        finally:
+            for mod in reversed(pressed):
+                flags &= ~MODIFIER_FLAGS[mod]
+                self.b.post_key(MODIFIER_KEYCODES[mod], False, flags)
 
     def drag(self, x: float, y: float, to_x: float, to_y: float) -> None:
         self.move_to(x, y)
@@ -151,8 +174,27 @@ class InputDriver:
         return _held()
 
     def type_text(self, text: str) -> None:
-        """Type via the unicode-string API (layout independent). \\n -> Enter, \\t -> Tab."""
+        """Paste text spans where possible and keep Enter and Tab as keys."""
         text = text.replace("\r\n", "\n").replace("\r", "\n")
+        prepare = getattr(self.b, "temporary_pasteboard", None)
+        if not callable(prepare):
+            self._type_chars(text)
+            return
+        for span in re.split(r"([\n\t])", text):
+            if not span:
+                continue
+            self.ks.check()
+            if span in ("\n", "\t"):
+                self._tap_named("enter" if span == "\n" else "tab")
+                continue
+            with prepare(span) as available:
+                if available:
+                    self.key("v", ("cmd",))
+                    self.sleep_ms(150)
+            if not available:
+                self._type_chars(span)
+
+    def _type_chars(self, text: str) -> None:
         for i, ch in enumerate(text):
             self.ks.check()
             if ch == "\n":

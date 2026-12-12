@@ -128,6 +128,22 @@ def test_roster_excludes_allies_and_records_late_enemy_arrivals():
     assert [(m["monster_id"], m["observed_after_first_turn"]) for m in mobs] == [(979, False), (970, True)]
 
 
+def test_roster_accepts_nested_fighter_refresh_and_synchronization_without_counting_twice():
+    from dofus_brain.world.farming_drops import observed_fighter_team
+
+    own = {"id": 10, "team": 0}
+    enemy = {"id": -1, "team": 1, "monster_id": 979, "level": 38}
+    events = [
+        {"kind": "fighter_refresh", "fighter": enemy},
+        {"kind": "fighter_synchronize", "fighters": [own, enemy, {"id": -2, "team": 0, "monster_id": 22}]},
+        {"kind": "turn_marker"},
+        {"kind": "fighter_refresh", "fighter": {"id": -3, "team": 1, "monster_id": 970, "level": 40}},
+    ]
+    assert observed_fighter_team(events, 10) == 0
+    assert [(mob["monster_id"], mob["level"], mob["observed_after_first_turn"])
+            for mob in observed_monsters(events, 10)] == [(979, 38, False), (970, 40, True)]
+
+
 def test_farming_timer_finishes_after_current_fight():
     from dofus_brain.server import Hub
     from dofus_brain.world.job_modes import farming_job_spec
@@ -203,7 +219,7 @@ def test_live_farming_result_is_saved_once_with_map_and_monsters(tmp_path):
             {"kind": "fight_result", "offset": 20, "rewards": [reward]},
             {"kind": "context_creation", "context": 1, "offset": 21},
             {"kind": "fighter_show", "actor_id": 123, "team": 0},
-            {"kind": "fighter_show", "actor_id": -1, "team": 1, "monster_id": 979},
+            {"kind": "fighter_show", "actor_id": -1, "team": 1, "monster_id": 979, "level": 38},
             {"kind": "fight_result", "offset": 30, "rewards": [reward]}]}
         hub._collect_farming_drops(0, payload)
         await hub._farming_drop_tasks[0]
@@ -211,7 +227,7 @@ def test_live_farming_result_is_saved_once_with_map_and_monsters(tmp_path):
         assert run.job_spec["stats"]["fights"] == 1
         with sqlite3.connect(hub._farming_drop_store.path) as db:
             assert db.execute("select map_id, area_name from fights").fetchall() == [(456, "Incarnam")]
-            assert db.execute("select monster_count, total_monster_level, xp from fight_measurements").fetchall() == [(3, 39, 4000)]
+            assert db.execute("select monster_count, total_monster_level, xp from fight_measurements").fetchall() == [(1, 38, 4000)]
             assert db.execute("select monster_id, item_id, quantity from drops_by_monster").fetchall() == [(979, 42, 3)]
     asyncio.run(exercise())
 

@@ -6,11 +6,13 @@ as farming or choosing a monster pack while making uncertainty explicit.
 from __future__ import annotations
 
 from collections import deque
+from functools import lru_cache
 import re
 from typing import Any
 
 from ..game.grid import Grid
 from ..textnorm import norm
+from .attack_execution import engagement_health
 from .roleplay_path import roleplay_neighbours
 from .obstacles import roleplay_blocked
 from .inventory_stock import ingredient_stock
@@ -47,23 +49,18 @@ def drop_job_condition_facts(conditions: list[str], jobs: list[dict[str, Any]]) 
     return facts
 
 
-def rank_harvest_candidates(result: dict[str, Any], candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    """Rank visible nodes by reachable approach distance on this exact map.
-
-    Distances are route estimates, not evidence a click or harvest succeeded.
-    Unknown terrain is returned explicitly instead of treating every cell as open.
-    """
+def roleplay_distances(result: dict[str, Any]):
     terrain = result.get("terrain") or {}
     start = (result.get("character") or {}).get("cell")
     if (result.get("map_id") is None or terrain.get("map_id") != result.get("map_id")
             or not isinstance(terrain.get("walkable_cells"), list)
             or not isinstance(start, int) or not 0 <= start < 560):
-        return {"state": "unknown", "candidates": [], "reason": "current terrain or player cell is not confirmed"}
+        return {}, set(), set(), "current terrain or player cell is not confirmed"
     grid = Grid()
     walkable = {int(c) for c in terrain["walkable_cells"] if isinstance(c, int) and 0 <= c < 560}
     walkable.difference_update(roleplay_blocked(result))
     if start not in walkable:
-        return {"state": "unknown", "candidates": [], "reason": "player cell is not walkable in current terrain"}
+        return {}, set(), set(), "player cell is not walkable in current terrain"
     own_id = (result.get("character") or {}).get("entity_id")
     actors = ((result.get("world") or {}).get("actors") or {}).values()
     occupied = {a.get("cell") for a in actors if isinstance(a, dict) and a.get("id") != own_id
@@ -98,6 +95,19 @@ def rank_harvest_candidates(result: dict[str, Any], candidates: list[dict[str, A
                     continue
             distances[cell] = distances[here] + 1
             todo.append(cell)
+    return distances, walkable, occupied, None
+
+
+def rank_harvest_candidates(result: dict[str, Any], candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rank visible nodes by reachable approach distance on this exact map."""
+    distances, walkable, occupied, reason = roleplay_distances(result)
+    if reason:
+        return {"state": "unknown", "candidates": [], "reason": reason}
+    grid = Grid()
+    terrain = result["terrain"]
+    start = result["character"]["cell"]
+    floors = terrain.get("movement_floors")
+    has_floors = isinstance(floors, list) and len(floors) == 560
     ranked = []
     farm_cells = {int(cell) for cell in terrain.get("farm_cells") or () if isinstance(cell, int)}
     for candidate in candidates:
@@ -108,6 +118,10 @@ def rank_harvest_candidates(result: dict[str, Any], candidates: list[dict[str, A
         # adjacent cell. Do not treat the blocked node itself as traversable.
         approaches = [p for p in [cell, *roleplay_neighbours(grid, cell)]
                       if p in distances and (p not in farm_cells or p == start)]
+        if has_floors:
+            # A cliff edge can be adjacent in cell coordinates while the
+            # interactable is only usable from its own level.
+            approaches = [p for p in approaches if abs(floors[p] - floors[cell]) <= 11]
         fallback = False
         skill_range = candidate.get("skill_range")
         free_adjacent = any(p in walkable and p not in occupied and p not in farm_cells
@@ -119,6 +133,7 @@ def rank_harvest_candidates(result: dict[str, Any], candidates: list[dict[str, A
             # one is within the server skill's range. This is a route hint;
             # the live harvest lifecycle still confirms the actual use.
             approaches = [p for p in distances if (p not in farm_cells or p == start)
+                          and (not has_floors or abs(floors[p] - floors[cell]) <= 11)
                           and grid.distance(p, cell) - 1 <= skill_range]
             fallback = bool(approaches)
         if not approaches:
@@ -128,6 +143,38 @@ def rank_harvest_candidates(result: dict[str, Any], candidates: list[dict[str, A
                        "range_fallback": fallback})
     ranked.sort(key=lambda c: (c["path_cost"], int(c.get("element_id") or 0)))
     return {"state": "ranked", "candidates": ranked, "unreachable": len(candidates) - len(ranked)}
+
+
+def harvest_node_order(result: dict[str, Any], ranked: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Find a shortest open route over a small batch of verified approaches."""
+    nodes = ranked[:8]
+    if len(nodes) < 2:
+        return nodes
+    character = result["character"]
+    destinations = [node["approach_cell"] for node in nodes]
+    # Pin each destination to the candidate's approach cell for both ends
+    # of each leg. These are path estimates. The client chooses actual feet.
+    costs = []
+    for node in nodes:
+        source = node["approach_cell"]
+        simulated = {**result, "character": {**character, "cell": source}}
+        costs.append(roleplay_distances(simulated)[0])
+
+    @lru_cache(maxsize=None)
+    def route(previous: int, remaining: int) -> tuple[int, int, tuple[int, ...]]:
+        best = (0, 0, ())
+        for index, node in enumerate(nodes):
+            if not remaining & (1 << index):
+                continue
+            distance = (node["path_cost"] if previous < 0
+                        else costs[previous].get(destinations[index]))
+            if distance is None:
+                continue
+            count, tail_cost, tail = route(index, remaining ^ (1 << index))
+            best = min(best, (count - 1, distance + tail_cost, (index, *tail)))
+        return best
+
+    return [nodes[index] for index in route(-1, (1 << len(nodes)) - 1)[2]]
 
 
 def quest_crafting_requirements(plan: dict[str, Any], inventory: dict[str, Any]) -> list[dict[str, Any]]:
@@ -347,7 +394,7 @@ def quest_preparation(quest_plan: dict[str, Any]) -> dict[str, Any]:
 
 def pack_assessment(character: dict[str, Any] | None, group: dict[str, Any], *,
                     max_total_level: int | None = None, limit_group_level: bool = True,
-                    include_health_risk: bool = True) -> dict[str, Any]:
+                    include_health_risk: bool = True, fight_hp_percent: int = 100) -> dict[str, Any]:
     """Report transparent pack facts and only a coarse risk tier.
 
     Without monster spells/resistances or an in-fight snapshot, a claim that a
@@ -372,15 +419,9 @@ def pack_assessment(character: dict[str, Any] | None, group: dict[str, Any], *,
             tier, reason = "review", "level/health gate is favourable; inspect live fight stats before attacking"
         else:
             tier, reason = "review", "requires a live fight-stat assessment"
-    health_known = (not isinstance(hp, bool) and not isinstance(hp_max, bool)
-                    and isinstance(hp, (int, float)) and isinstance(hp_max, (int, float))
-                    and hp_max > 0 and 0 <= hp <= hp_max)
-    full_health = health_known and hp == hp_max
-    can_engage = full_health
+    can_engage, readiness_reason = engagement_health(character, fight_hp_percent=fight_hp_percent)
     return {"entity_id": group.get("entity_id"), "cell": group.get("cell"), "members": len(members),
             "member_levels": levels, "total_level": total, "character_level": own_level,
-            "health_ratio": hp_ratio, "full_health_required": True, "fight_ready": can_engage,
-            "fight_readiness_reason": "health is protocol-confirmed at full" if full_health else (
-                f"wait for full health ({int(hp)}/{int(hp_max)}) before initiating a fight" if health_known
-                else "waiting for protocol-confirmed health before starting a fight"),
+            "health_ratio": hp_ratio, "full_health_required": fight_hp_percent == 100, "fight_ready": can_engage,
+            "fight_readiness_reason": readiness_reason,
             "risk": tier, "reason": reason}

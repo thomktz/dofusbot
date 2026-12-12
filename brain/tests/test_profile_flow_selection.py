@@ -31,7 +31,7 @@ def test_newer_profile_connection_wins_over_larger_old_capture():
     hub._profile_observations = {}
     hub._attach_map_asset = lambda _: None
     hub._attach_latest_terrain = lambda *args, **kwargs: None
-    with patch("dofus_brain.server.parse_streams", side_effect=lambda server, client, packets: len(server)), \
+    with patch("dofus_brain.server.LiveFlowDecoder.decode", side_effect=lambda server, client, packets: len(server)), \
          patch("dofus_brain.server.scan_json", side_effect=lambda size: {"bytes": size}):
         result = hub._parse_profile_flows("/tmp/flow.pcap")
     assert result["cra"]["flow"]["client_port"] == 101
@@ -52,7 +52,7 @@ def test_new_socket_binding_decodes_packets_already_captured():
     hub._attach_map_asset = lambda _: None
     hub._attach_latest_terrain = lambda *args, **kwargs: None
     with (
-        patch("dofus_brain.server.parse_streams", return_value={"map_id": 42}),
+        patch("dofus_brain.server.LiveFlowDecoder.decode", return_value={"map_id": 42}),
         patch("dofus_brain.server.scan_json", side_effect=lambda state: state),
     ):
         assert hub._parse_profile_flows(str(path))["cra"]["map_id"] == 42
@@ -69,7 +69,7 @@ def test_packet_confirmation_decode_never_waits_for_periodic_socket_lookup():
     hub._attach_latest_terrain = lambda *args, **kwargs: None
     with (
         patch.object(Hub, "_profile_tcp_ports", side_effect=AssertionError("lsof on the confirmation path")),
-        patch("dofus_brain.server.parse_streams", return_value={"map_id": 42}),
+        patch("dofus_brain.server.LiveFlowDecoder.decode", return_value={"map_id": 42}),
         patch("dofus_brain.server.scan_json", side_effect=lambda state: state),
     ):
         assert hub._parse_profile_flows(str(path), refresh_ports=False)["cra"]["map_id"] == 42

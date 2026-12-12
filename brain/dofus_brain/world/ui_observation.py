@@ -72,6 +72,64 @@ def release_notice_button_region(lines: list[dict], width: float, height: float)
             min(height, bottom + 4 * line_height))
 
 
+def information_dialog_dismiss_button(lines: list[dict], width: float, height: float) -> tuple[float, float] | None:
+    """Find a centered Information dialog with one acknowledgment and no choices."""
+    labels = [(norm(str(line.get("text") or "")), line["box"]) for line in lines
+              if len(line.get("box") or ()) == 4]
+    titles = [box for label, box in labels if label in {"information", "informations"}]
+    if not titles and (idle := roleplay_inactivity_region(lines, width, height)) is not None:
+        buttons = [box for label, box in labels if label.translate(str.maketrans("ок", "ok")) == "ok"
+                   and idle[0] <= (box[0] + box[2]) / 2 <= idle[2] and idle[1] <= box[1] < idle[3]]
+        if len(buttons) == 1:
+            x1, y1, x2, y2 = buttons[0]
+            return (x1 + x2) / 2, (y1 + y2) / 2
+    if len(titles) != 1:
+        return None
+    title = titles[0]
+    center = (title[0] + title[2]) / 2
+    if abs(center - width / 2) > .10 * width or not .20 * height < title[1] < .65 * height:
+        return None
+    panel_lines = [(label, box) for label, box in labels if box[1] > title[3]
+                   and box[3] < .85 * height and abs((box[0] + box[2]) / 2 - center) < .24 * width]
+    dismiss_labels = {"ok", "fermer", "close", "d'accord"}
+    if any(label in {"annuler", "cancel", "oui", "yes", "non", "no", "accepter", "accept", "refuser", "decline",
+                     "confirmer", "confirm", "valider"} for label, _ in panel_lines):
+        return None
+    buttons = [box for label, box in panel_lines if label in dismiss_labels
+               and abs((box[0] + box[2]) / 2 - center) < .10 * width
+               and any(len(body) > 8 and body_box[3] < box[1] for body, body_box in panel_lines)]
+    if len(buttons) == 1:
+        x1, y1, x2, y2 = buttons[0]
+        return (x1 + x2) / 2, (y1 + y2) / 2
+    return None
+
+
+def roleplay_inactivity_region(lines: list[dict], width: float, height: float) -> tuple[float, float, float, float] | None:
+    """Localize the button below the confirmed idle-client closure warning."""
+    labels = [(norm(str(line.get("text") or "")), line["box"]) for line in lines if len(line.get("box") or ()) == 4]
+    matches = [box for label, box in labels if label in {"inactivite", "inactivity"} and
+               abs((box[0] + box[2]) / 2 - width / 2) < .10 * width and .25 * height < box[1] < .65 * height]
+    if len(matches) != 1:
+        return None
+    title = matches[0]
+    center, line_height = (title[0] + title[2]) / 2, max(1, title[3] - title[1])
+    body = [(label, box) for label, box in labels if title[3] < box[1] < title[3] + 8 * line_height
+            and box[0] < center < box[2]]
+    text = " ".join(label for label, _ in body)
+    if (("reste inactif" in text and "jeu va se fermer" in text)
+            or ("inactive" in text and "automatically close" in text)):
+        bottom = max(box[3] for label, box in body if len(label) > 12)
+        return center - width * .09, bottom, center + width * .09, min(height, bottom + 5 * line_height)
+    return None
+
+
+def forgemage_workshop_visible(lines: list[dict]) -> bool:
+    """Recognize the personal rune workshop when it has no craft packet."""
+    labels = [norm(str(line.get("text") or "")).strip() for line in lines]
+    return ({"inventaire", "fusionner", "fusionner tout"}.issubset(labels)
+            and any(label.startswith(("reliquat", "deposez un objet a forgemager")) for label in labels))
+
+
 def scene_view_exit(lines: list[dict]) -> tuple[float, float] | None:
     """Localize the explicit exit control in the viewport's top toolbar."""
     buttons = [line["box"] for line in lines if len(line.get("box") or ()) == 4
@@ -139,6 +197,22 @@ def action_rejected_notice(lines: list[dict], width: float) -> bool:
                 and label.removesuffix("x").strip() in {"action impossible", "action not possible"}):
             return True
     return False
+
+
+def clear_roleplay_hud(lines: list[dict], width: float, height: float, coords: tuple[int, int]) -> bool:
+    """Confirm the expected map HUD and leave unfamiliar centered panels for recovery."""
+    location = False
+    for line in lines:
+        box = line.get("box") or ()
+        if len(box) != 4:
+            continue
+        text = norm(str(line.get("text") or ""))
+        match = re.match(r"^\s*\[?(-?\d+)\s*[,;]\s*(-?\d+)\]?(?:\s|$)", text)
+        if match and box[0] < .15 * width and box[1] < .17 * height:
+            location |= tuple(map(int, match.groups())) == coords
+        if box[0] < .75 * width and box[2] > .25 * width and .22 * height < box[1] < .76 * height:
+            return False
+    return location
 
 
 def player_context_menu(lines: list[dict]) -> bool:

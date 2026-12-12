@@ -145,6 +145,9 @@ def test_events_post(mac):
     tap, ev = posted[-1]
     assert tap == "kCGHIDEventTap" and ev["t"] == q.kCGEventRightMouseDown and ev["b"] == 1
     assert ev["f"]["kCGMouseEventClickState"] == 2 and ev["f"]["kCGEventSourceUserData"] == e.EVENT_MAGIC
+    assert ev["flags"] == 0
+    e.post_mouse("down", 10, 20, flags=0x40000)
+    assert posted[-1][1]["flags"] == 0x40000
     e.post_text("😀", True)
     assert posted[-1][1]["u"] == (2, "😀") and posted[-1][1]["flags"] == 0
     e.post_key(36, False, 0x100000, None)
@@ -163,7 +166,7 @@ def test_hotkey_tap_callback(mac):
     import threading
     hit = threading.Event()
     tap = e.HotkeyTap(hit.set)
-    ev = {"kc": 40, "flags": 0x40000 | 0x80000 | 0x100000}
+    ev = {"kc": 100, "flags": 0}  # F8
     assert tap._callback(None, q.kCGEventKeyDown, ev, None) is ev
     assert hit.wait(1)
     hit.clear()

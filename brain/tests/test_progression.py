@@ -10,6 +10,7 @@ def test_confirmed_defeat_lowers_explicit_level_ceiling_without_changing_minimum
     job = {"user_min_total_level": 25, "user_max_total_level": 50}
     assert adjust_farm_level_after_defeat(job, {"outcome": 2}) is None
     assert adjust_farm_level_after_defeat(job, {"outcome": 0}) == 45
+    assert adjust_farm_level_after_defeat(job, {"outcome": 0}, defeated_total_level=37) == 32
     assert job["user_min_total_level"] == 25
 
 

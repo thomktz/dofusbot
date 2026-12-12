@@ -1,12 +1,16 @@
 """Passive Dofus 3.8 schemas verified against an in-game login capture."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 from .network_scan import (
     COMBAT_CHARACTERISTICS,
+    FIGHT_BUFF_STATS,
     NetworkCharacter,
     NetworkDialog,
     NetworkGroup,
     NetworkInventory,
+    NetworkJob,
     NetworkMember,
     NetworkPlayer,
     NetworkProtocolEvent,
@@ -47,10 +51,25 @@ def _selection(blob):
     return None
 
 
+def _selection_appearance(blob):
+    selected = _parts(_parts(_parts(blob).get(1)).get(2))
+    details = _parts(selected.get(2))
+    appearance = _parts(details.get(5))
+    breed = appearance.get(6)
+    look = _parts(_parts(appearance.get(2)).get(5))
+    if look.get(2) == 2:
+        # The mount is the outer look. The carried character has its own skin.
+        look = _parts(look.get(3))
+    skins = look.get(1)
+    if type(breed) is int and breed > 0 and isinstance(skins, bytes):
+        return breed, _packed_varints(skins)
+    return None, []
+
+
 def _map_id(blob):
     fields = _parts(blob)
     map_id, subarea = fields.get(11), fields.get(15)
-    if type(map_id) is int and map_id > 1000000 and type(subarea) is int and subarea > 0:
+    if type(map_id) is int and map_id > 0 and type(subarea) is int and subarea > 0:
         return map_id
     return None
 
@@ -226,23 +245,54 @@ def _inventory_objects(fields):
                 yield {"uid": uid, "gid": gid, "quantity": quantity, "position": entry.get(1, 63)}
 
 
+def _learned_spells(fields):
+    spells = []
+    for n, w, record in fields:
+        if (n, w) != (1, 2):
+            continue
+        entry = _parts(record)
+        spell_id, level = entry.get(3), entry.get(5)
+        if type(spell_id) is int and spell_id > 0 and type(level) is int and level > 0:
+            spells.append({"spell_id": spell_id, "level": level, "available": bool(entry.get(2))})
+    return spells
+
+
+def _spell_shortcuts(fields, entry_field):
+    shortcuts = []
+    for n, w, record in fields:
+        if (n, w) != (entry_field, 2):
+            continue
+        entry = _parts(record)
+        slot, spell_id = entry.get(4, 0), _parts(entry.get(5)).get(1)
+        if type(slot) is int and type(spell_id) is int and spell_id > 0:
+            shortcuts.append({"bar": 1, "slot": slot, "kind": "spell", "spell_id": spell_id})
+    return sorted(shortcuts, key=lambda record: record["slot"])
+
+
 def _dialog_question(current, blob, offset):
     fields = _fields(blob)
     message = next((v for n, w, v in fields if n == 2 and w == 0 and v > 0), None)
     if message is None or current is None:
         return
     replies = []
+    reply_kamas_costs = {}
     decoded = True
     for n, wire, value in fields:
         if n != 1:
             continue
-        reply = _parts(value).get(3) if wire == 2 else None
+        reply_fields = _parts(value) if wire == 2 else {}
+        reply = reply_fields.get(3)
         if type(reply) is int and reply > 0:
             replies.append(reply)
+            # The 3.8 bank quote is attached to the storage reply itself.
+            cost = _parts(reply_fields.get(2)).get(3)
+            if type(cost) is int and 0 <= cost < 2**63:
+                reply_kamas_costs[str(reply)] = cost
         else:
             decoded = False
     current.message_id, current.replies = message, replies
     current.stages.append({"message_id": message, "params": [], "replies": replies,
+                           "reply_kamas_costs": reply_kamas_costs,
                            "replies_decoded": decoded, "offset": offset})
 
 
@@ -257,15 +307,19 @@ def _fighter(blob):
                                    if (n, w) == (1, 2))
     disposition = _parts(info.get(5, b""))
     monster = _parts(_parts(info.get(9, b"")).get(1, b""))
+    companion = _parts(info.get(3))
     # This status record sets team 1 explicitly and omits the default team 0.
     # A missing status record does not establish a team.
-    fighter = {"id": _signed(ident), **_life(stats)}
+    fighter = {"id": _signed(ident), **_life(stats),
+               "characteristics": {name: stats[stat] for stat, name in COMBAT_CHARACTERISTICS.items() if stat in stats}}
     if type(cell) is int and 0 <= cell <= 559:
         fighter["cell"] = cell
     if disposition and disposition.get(3, 0) in (0, 1):
         fighter["team"] = disposition.get(3, 0)
     if monster:
         fighter.update(kind="monster", monster_id=monster.get(3), grade=monster.get(2), level=monster.get(1))
+    elif all(type(companion.get(i)) is int and companion[i] > 0 for i in (2, 3, 4)) and companion[2] == info.get(6):
+        fighter.update(kind="companion", owner_id=_signed(companion[2]), level=companion[3], companion_id=companion[4])
     for stat, key in ((1, "pa"), (23, "pm"), (96, "shield_points")):
         if stat in stats:
             fighter[key] = stats[stat]
@@ -288,11 +342,32 @@ def _combat_effect(blob):
         cast_number = _parts(body.get(3, b"")).get(6)
         return {**event, "kind": "spell_cast" if cast_number else "spell_effect_trigger", "spell_id": spell_id,
                 "destination_cell": body.get(7, 0), "target_id": _signed(target) if type(target) is int else None}
-    if action in (99, 100) and isinstance(fields.get(1), bytes):
+    if action in {80, *range(91, 101)} and isinstance(fields.get(1), bytes):
         body = _parts(fields[1])
         target, loss = body.get(5), body.get(4, 0)
+        shield_loss = body.get(2, 0)
         if type(target) is int and type(loss) is int:
-            return {**event, "kind": "hp_loss", "target_id": _signed(target), "hp_loss": loss}
+            return {**event, "kind": "hp_loss", "target_id": _signed(target), "hp_loss": loss,
+                    "shield_loss": shield_loss if type(shield_loss) is int else 0}
+    if action in {2998, 2999, 3000, 3001} and isinstance(fields.get(2), bytes):
+        body = _parts(fields[2])
+        target, gain = body.get(1), body.get(2)
+        if type(target) is int and type(gain) is int and gain > 0:
+            return {**event, "kind": "hp_gain", "target_id": _signed(target), "hp_gain": gain}
+    if action == 4 and isinstance(fields.get(34), bytes):
+        body = _parts(fields[34])
+        target, destination = body.get(1), body.get(3, 0)
+        if type(target) is int and type(destination) is int and 0 <= destination < 560:
+            return {**event, "kind": "teleport", "target_id": _signed(target), "end_cell": destination}
+    if action == 8 and isinstance(fields.get(10), bytes):
+        body = _parts(fields[10])
+        target, target_cell, source_cell = body.get(2), body.get(1, 0), body.get(3, 0)
+        if (type(target) is int and target != source
+                and all(type(cell) is int and 0 <= cell < 560 for cell in (target_cell, source_cell))):
+            return {**event, "kind": "fighter_dispositions", "dispositions": [
+                {"actor_id": _signed(target), "cell": target_cell},
+                {"actor_id": _signed(source), "cell": source_cell},
+            ]}
     if action == 5 and isinstance(fields.get(12), bytes):
         body = _parts(fields[12])
         target, start, end = body.get(4), body.get(5, 0), body.get(3, 0)
@@ -301,7 +376,7 @@ def _combat_effect(blob):
     if action == 103 and isinstance(fields.get(6), bytes):
         target = _parts(fields[6]).get(1)
         if type(target) is int:
-            return {**event, "kind": "action_effect", "dead_id": _signed(target)}
+            return {**event, "kind": "death", "dead_id": _signed(target)}
     return None
 
 
@@ -331,6 +406,29 @@ def _summoned_fighters(blob):
             if stat in available:
                 fighter[f"{key}_current"] = available[stat]
         yield fighter
+
+
+def _fight_buff(blob):
+    wrapper = _parts(_parts(blob).get(3))
+    payload = _parts(wrapper.get(2))
+    detail = _parts(payload.get(2))
+    source, effect = wrapper.get(1), payload.get(3)
+    target, spell, ident = detail.get(10), detail.get(8), detail.get(16)
+    if not all(type(value) is int for value in (source, effect, target, spell, ident)):
+        return None
+    buff = {"source": _signed(source), "effect_id": effect, "target_id": _signed(target),
+            "spell_id": spell, "id": ident}
+    amount, turns = detail.get(5), detail.get(11)
+    if type(turns) is int:
+        buff["turns"] = _signed(turns)
+    if type(amount) is int and effect in FIGHT_BUFF_STATS:
+        stat, sign = FIGHT_BUFF_STATS[effect]
+        buff["stats"] = {stat: sign * abs(_signed(amount))}
+    elif type(amount) is int and amount > 0 and effect in {1020, 1039, 1040}:
+        buff["shield" if effect == 1040 else "shield_percent"] = amount
+    elif type(amount) is int and amount > 0 and effect in {950, 951}:
+        buff["state" if effect == 950 else "removed_state"] = amount
+    return buff if any(key in buff for key in ("stats", "shield", "shield_percent", "state", "removed_state")) else None
 
 
 def _fight_rewards(fields):
@@ -392,13 +490,44 @@ def _placement_sides(blob):
     return None
 
 
-def parse_current_build(events, stream_size, packets):
-    scan = NetworkScan(groups=[], players=[], packets=packets, bytes=stream_size,
-                       protocol_version="3.8")
-    active, completed, actors = {}, set(), {}
-    bag, seen_gids = {}, set()
-    in_fight, turn = False, 0
-    terrain = None
+@dataclass
+class CurrentBuildState:
+    scan: NetworkScan = field(default_factory=lambda: NetworkScan([], [], 0, 0, protocol_version="3.8"))
+    active: dict = field(default_factory=dict)
+    completed: set = field(default_factory=set)
+    actors: dict = field(default_factory=dict)
+    bag: dict = field(default_factory=dict)
+    seen_gids: set = field(default_factory=set)
+    jobs: dict = field(default_factory=dict)
+    craft_ingredients: dict = field(default_factory=dict)
+    in_fight: bool = False
+    turn: int = 0
+    terrain: dict | None = None
+
+
+def _challenge(blob):
+    row = _parts(blob)
+    ident = row.get(1)
+    if type(ident) is not int or ident <= 0 or type(row.get(2, 0)) is not int:
+        return None
+    targets = []
+    for number, wire, value in _wire_fields(blob):
+        if (number, wire) == (3, 2):
+            target = _parts(value)
+            actor_id = target.get(2)
+            if type(actor_id) is int:
+                targets.append({"actor_id": _signed(actor_id), "cell": target.get(3, 0)})
+    return {"id": ident, "state": row.get(2, 0),
+            "drop_bonus": row.get(4, 0), "xp_bonus": row.get(5, 0), "targets": targets}
+
+
+def parse_current_build(events, stream_size, packets, *, state=None):
+    state = state if state is not None else CurrentBuildState()
+    scan = state.scan
+    scan.bytes, scan.packets = stream_size, packets
+    active, completed, actors = state.active, state.completed, state.actors
+    bag, seen_gids = state.bag, state.seen_gids
+    in_fight, turn, terrain = state.in_fight, state.turn, state.terrain
     for offset, alias, blob in events:
         fields = _fields(blob)
         scalars = {}
@@ -415,13 +544,47 @@ def parse_current_build(events, stream_size, packets):
                 scan.map_id, actors = None, {}
                 scan.interactives, scan.stated_elements = [], []
                 scan.dialog = None
+                scan.storage = None
+                scan.craft = None
                 scan.inventory = NetworkInventory()
+                state.jobs.clear()
+                scan.jobs = []
+                scan.profession_events.clear()
+                scan.forgemage_result = None
                 bag.clear()
                 seen_gids.clear()
                 scan.map_events.append({"kind": "roleplay_map_invalidated", "type": alias, "offset": offset})
             scan.character.entity_id, scan.character.level, scan.character.name = ident, level, name
+            scan.character.breed_id, scan.character.appearance_skins = _selection_appearance(blob)
         elif alias == "kwb":
             _stats(scan.character, blob)
+        elif alias == "itb":  # JobExperiencesUpdateEvent, including the login snapshot
+            updates = []
+            for number, wire, record in fields:
+                if (number, wire) != (2, 2):
+                    continue
+                row = _parts(record)
+                level, job_id = row.get(1), row.get(2)
+                xp, next_xp, floor = row.get(3, 0), row.get(4), row.get(6, 0)
+                if (type(job_id) is not int or job_id <= 0 or type(level) is not int or not 1 <= level <= 200
+                        or type(floor) is not int or type(xp) is not int or not 0 <= floor <= xp
+                        or (next_xp is not None and (type(next_xp) is not int or next_xp < xp))):
+                    continue
+                state.jobs[job_id] = NetworkJob(job_id=job_id, level=level, xp=xp, xp_floor=floor,
+                                                 xp_next=next_xp, update_offset=offset)
+                updates.append({"job_id": job_id, "level": level, "xp": xp})
+            if updates:
+                scan.profession_events.append({"kind": "xp", "offset": offset, "jobs": updates})
+                del scan.profession_events[:-256]
+            scan.jobs = list(state.jobs.values())
+        elif alias == "kgr":  # Personal workshop result, including forgemagie
+            row = _parts(blob)
+            equipment = _parts(_parts(row.get(2)).get(1))
+            uid, gid, status = equipment.get(4), equipment.get(6), row.get(3)
+            if type(uid) is int and uid > 0 and type(gid) is int and gid > 0 and type(status) is int:
+                scan.forgemage_result = {"offset": offset, "item_uid": uid, "item_id": gid, "status": status}
+                if scan.craft is not None:
+                    scan.craft["last_result"] = {"offset": offset, "item_id": gid, "result_code": status}
         elif alias == "kvy" and scan.character.entity_id is not None:
             level = _parts(blob).get(2)
             if type(level) is int and (scan.character.level or 0) <= level <= 200:
@@ -454,11 +617,25 @@ def parse_current_build(events, stream_size, packets):
             bag = {item["uid"]: item for item in items}
             seen_gids.update(item["gid"] for item in items)
             kamas = next((v for n, w, v in fields if (n, w) == (3, 0)), None)
-            scan.inventory = NetworkInventory(observed=True, kamas=kamas)
-        elif alias == "iuu" and scan.inventory.observed:
+            scan.inventory = NetworkInventory(observed=True, kamas=kamas, weight=scan.inventory.weight,
+                                              weight_max=scan.inventory.weight_max)
+        elif alias == "iup" and scan.inventory.observed and len(fields) == 1 and fields[0][:2] == (1, 0):
+            scan.inventory.kamas = fields[0][2]
+        elif (alias == "iuu" or (alias == "ivh" and scan.craft is not None)) and scan.inventory.observed:
             for item in _inventory_objects(fields):
                 bag[item["uid"]] = item
                 seen_gids.add(item["gid"])
+        elif alias == "iuh" and scan.inventory.observed:
+            uid = _parts(blob).get(1)
+            if type(uid) is int:
+                bag.pop(uid, None)
+        elif alias == "iwn" and scan.inventory.observed:
+            for n, w, record in fields:
+                if (n, w) == (1, 2):
+                    for uid in _packed_varints(record):
+                        bag.pop(uid, None)
+                elif (n, w) == (1, 0):
+                    bag.pop(record, None)
         elif alias == "iuv" and scan.inventory.observed:
             for n, w, record in fields:
                 if (n, w) != (2, 2):
@@ -470,32 +647,119 @@ def parse_current_build(events, stream_size, packets):
                         bag[uid]["quantity"] = quantity
                     elif quantity == 0:
                         del bag[uid]
+        elif alias == "iux" and scan.inventory.observed:
+            movement = _parts(blob)
+            uid, position = movement.get(2), movement.get(3, 0)
+            if type(uid) is int and uid in bag and type(position) is int:
+                bag[uid]["position"] = position
         elif alias == "iuz":
             weight = _parts(blob)
             current, maximum = weight.get(1, 0), weight.get(2)
             if type(current) is int and current >= 0 and type(maximum) is int and maximum > 0:
                 scan.inventory.weight, scan.inventory.weight_max = current, maximum
-        elif alias in {"hnj", "jzj"}:
-            spells = []
-            for n, w, record in fields:
-                if (n, w) != (1, 2):
+        elif alias == "kha":
+            skill = _parts(blob).get(3)
+            # The personal workshop opens after our own use of a station
+            # with this exact skill, not after another actor's interaction.
+            if type(skill) is int and skill > 0 and scan.map_id is not None and any(
+                    event.get("kind") == "interactive_used" and event.get("actor_id") == scan.character.entity_id
+                    and event.get("skill_id") == skill and 0 < offset - event["offset"] < 65_536
+                    for event in list(scan.map_events)[-12:]):
+                scan.craft = {"active": True, "skill_id": skill, "opened_offset": offset}
+                state.craft_ingredients.clear()
+        elif alias == "kht" and scan.craft is not None:
+            # Workshop ingredient add. Field 4 carries the same ObjectItem
+            # envelope used by bag snapshots; these are workstation slots.
+            records = [(1, 2, value) for number, wire, value in fields if (number, wire) == (4, 2)]
+            changed = False
+            for item in _inventory_objects(records):
+                state.craft_ingredients[item["uid"]] = {"gid": item["gid"], "quantity": item["quantity"]}
+                changed = True
+            if changed:
+                scan.craft["ingredients"] = list(state.craft_ingredients.values())
+                scan.craft["ingredients_offset"] = offset
+        elif alias == "kgh" and scan.craft is not None:
+            uid = _parts(blob).get(2)
+            if uid in state.craft_ingredients:
+                del state.craft_ingredients[uid]
+                scan.craft["ingredients"] = list(state.craft_ingredients.values())
+                scan.craft["ingredients_offset"] = offset
+        elif alias == "khm":
+            exchange = _parts(blob)
+            slots, exchange_type = exchange.get(1), exchange.get(2)
+            scan.storage = (
+                {"kind": "bank", "exchange_type": exchange_type, "max_slots": slots,
+                 "opened_offset": offset, "items_observed": False, "objects": []}
+                if exchange_type == 15 and type(slots) is int and slots > 10_000 else None
+            )
+        elif scan.storage is not None and alias in {"ivv", "iwa", "iwt"}:
+            if alias == "ivv":
+                scan.storage["items_observed"] = True
+                scan.storage["kamas"] = _parts(blob).get(2, 0)
+            if scan.storage["items_observed"]:
+                objects = {} if alias == "ivv" else {row["uid"]: row for row in scan.storage["objects"]}
+                for item in _inventory_objects(fields):
+                    objects[item["uid"]] = {key: item[key] for key in ("uid", "gid", "quantity")}
+                scan.storage.update(objects=list(objects.values()), last_item_offset=offset)
+        elif alias == "ivd" and scan.storage is not None and scan.storage["items_observed"]:
+            uid = _parts(blob).get(1)
+            objects = scan.storage["objects"]
+            if type(uid) is int and any(row["uid"] == uid for row in objects):
+                scan.storage.update(objects=[row for row in objects if row["uid"] != uid],
+                                    last_item_offset=offset)
+        elif alias == "mcr":
+            # Brial capture: subareas 31, 161 and 1025 matched +67%, +66% and
+            # +64% on screen. An absent percentage field represents zero.
+            rows = {}
+            for number, wire, value in fields:
+                if (number, wire) != (2, 2):
                     continue
-                entry = _parts(record)
-                spell_id, level = entry.get(3), entry.get(5)
-                if type(spell_id) is int and spell_id > 0 and type(level) is int and level > 0:
-                    spells.append({"spell_id": spell_id, "level": level, "available": bool(entry.get(2))})
-            if spells:
+                entry = _parts(value)
+                ident, percent = entry.get(4), _signed(entry.get(3, 0)) if type(entry.get(3, 0)) is int else None
+                if type(ident) is not int or ident <= 0 or percent is None or not -100 <= percent <= 120 or ident in rows:
+                    break
+                rows[ident] = percent
+            else:
+                if rows:
+                    scan.zone_bonuses = {"offset": offset, "modifiers": rows}
+        elif alias == "kfj":
+            # 3.8 buyer-open. Validate the exchange limits and the packed
+            # catalog before treating a packet as an open window.
+            buyer = _parts(_parts(blob).get(1))
+            max_level, types = buyer.get(2), buyer.get(3)
+            if type(max_level) is int and max_level > 0 and isinstance(types, bytes):
+                allowed_types = _packed_varints(types)
+                if allowed_types and all(0 < ident < 10000 for ident in allowed_types):
+                    scan.market = {"observed": True, "open": False, "house_open": True,
+                                   "mode": "buy", "session_offset": offset,
+                                   "allowed_types": allowed_types, "max_item_level": max_level}
+        elif alias == "kjo" and scan.market.get("mode") == "buy":
+            # The buyer's item-detail response repeats the selected item ID
+            # in its envelope and in the item record.
+            listing = _parts(blob)
+            item_type, gid = listing.get(1), listing.get(3)
+            details = _parts(listing.get(2))
+            scan.market.pop("selected_listing", None)
+            if (item_type in scan.market.get("allowed_types", ()) and type(gid) is int and gid > 0
+                    and details.get(3) == item_type and details.get(5) == gid):
+                scan.market["selected_listing"] = {"gid": gid, "offset": offset}
+        elif alias == "kjl" and _parts(blob).get(1) == 11:
+            scan.storage = None
+            scan.craft = None
+            if scan.market.get("house_open"):
+                scan.market.update(open=False, house_open=False, mode=None, closed_offset=offset)
+                scan.market.pop("selected_listing", None)
+        elif alias == "hnj":
+            if spells := _learned_spells(fields):
                 scan.spells = spells
+        elif alias == "jzj" and in_fight:
+            bar = _parts(blob)
+            controller, actor = bar.get(4), bar.get(6)
+            if controller == scan.character.entity_id and type(actor) is int:
+                scan.fight_loadouts[_signed(actor)] = {"spells": _learned_spells(fields),
+                                                        "shortcuts": _spell_shortcuts(fields, 2)}
         elif alias == "iwr" and _parts(blob).get(2) == 1:
-            shortcuts = []
-            for n, w, record in fields:
-                if (n, w) != (3, 2):
-                    continue
-                entry = _parts(record)
-                slot, spell_id = entry.get(4, 0), _parts(entry.get(5)).get(1)
-                if type(slot) is int and type(spell_id) is int and spell_id > 0:
-                    shortcuts.append({"bar": 1, "slot": slot, "kind": "spell", "spell_id": spell_id})
-            scan.shortcuts = sorted(shortcuts, key=lambda record: record["slot"])
+            scan.shortcuts = _spell_shortcuts(fields, 3)
         elif alias == "iow":
             dialogue = _parts(blob)
             if dialogue.get(2) == scan.map_id and type(dialogue.get(3)) is int:
@@ -506,8 +770,10 @@ def parse_current_build(events, stream_size, packets):
             scan.dialog = None
         elif alias == "kdg" and type(_parts(blob).get(6)) is int:
             in_fight, turn = True, 0
+            scan.fight_loadouts.clear()
             terrain = scan.fight_terrain = None
             scan.dialog = None
+            scan.market = {}
             scan.map_id, actors = None, {}
             scan.interactives, scan.stated_elements = [], []
             scan.fight_map_id = None
@@ -519,7 +785,7 @@ def parse_current_build(events, stream_size, packets):
             scan.fight_events.append({"kind": "placement_positions", "type": alias, "offset": offset, "sides": sides})
         elif alias == "jtr" and in_fight:
             fight_map = _parts(blob).get(1)
-            if type(fight_map) is int and fight_map > 1000000:
+            if type(fight_map) is int and fight_map > 0:
                 scan.fight_map_id = fight_map
                 if terrain:
                     scan.fight_terrain = {**terrain, "map_id": fight_map}
@@ -527,7 +793,23 @@ def parse_current_build(events, stream_size, packets):
                                               "offset": offset, "map_id": fight_map})
         elif alias == "jyd" and in_fight and (rewards := _fight_rewards(fields)):
             scan.fight_events.append({"kind": "fight_result", "type": alias, "offset": offset, "rewards": rewards})
-        elif in_fight and alias in {"jyx", "kaa", "jza", "jzz", "jxf", "jwy", "jzi"}:
+        elif in_fight and alias in {"kyw", "kys", "kze"}:
+            proposal = alias == "kyw"
+            choices = [item for n, w, record in fields if (n, w) == (2 if proposal else 1, 2)
+                       if (item := _challenge(record)) is not None]
+            event = {"kind": {"kyw": "challenge_proposals", "kys": "challenge_selected",
+                              "kze": "challenge_targets"}[alias],
+                     "type": alias, "offset": offset, "challenges": choices}
+            if proposal:
+                event["timer"] = next((v for n, w, v in fields if (n, w) == (3, 0)), None)
+            scan.fight_events.append(event)
+        elif alias == "kzl" and in_fight:
+            result = _parts(blob)
+            ident, success = result.get(1), result.get(2, 0)
+            if type(ident) is int and ident > 0 and success in (0, 1):
+                scan.fight_events.append({"kind": "challenge_result", "type": alias, "offset": offset,
+                                          "challenge_id": ident, "success": bool(success)})
+        elif in_fight and alias in {"jyx", "kaa", "jza", "jzz", "jxf", "jwy", "jzi", "jys", "jzu"}:
             update = _parts(blob)
             event = None
             if alias == "jyx":
@@ -551,6 +833,10 @@ def parse_current_build(events, stream_size, packets):
                 for fighter in _summoned_fighters(blob):
                     scan.fight_events.append({"kind": "fighter_show", "type": alias, "offset": offset,
                                               "actor_id": fighter["id"], "fighter": fighter})
+            elif alias == "jys" and (buff := _fight_buff(blob)) is not None:
+                event = {"kind": "buff_added", "buff": buff}
+            elif alias == "jzu" and type(update.get(2)) is int and type(update.get(3)) is int:
+                event = {"kind": "buff_removed", "buff_id": update[2], "target_id": _signed(update[3])}
             elif alias == "jzi" and type(update.get(2)) is int:
                 stats, available = _stat_totals(record for n, w, record in _wire_fields(update.get(1))
                                                if (n, w) == (1, 2))
@@ -559,21 +845,32 @@ def parse_current_build(events, stream_size, packets):
                                              if stat in stats}}
                 for stat, key in ((1, "pa"), (23, "pm"), (96, "shield_points")):
                     if stat in stats:
-                        event[key] = stats[stat]
-                    if stat in available:
-                        event[f"{key}_current"] = available[stat]
+                        if stat in available or stat == 96:
+                            event[key] = stats[stat]
+                        if stat != 96:
+                            # The simple stat variant carries the current
+                            # points for non-player actors. Preserve the
+                            # maximum from the fighter roster.
+                            event[f"{key}_current"] = available.get(stat, stats[stat])
             if event:
                 scan.fight_events.append({"offset": offset, "type": alias, **event})
         elif alias == "jrx":
             target = _parts(blob).get(1)
-            if type(target) is int and target > 1000000 and target != scan.map_id:
+            if type(target) is int and target > 0 and target != scan.map_id:
                 scan.map_id, actors = None, {}
                 scan.dialog = None
+                scan.storage = None
+                scan.craft = None
+                scan.market = {}
                 scan.interactives, scan.stated_elements = [], []
                 scan.map_events.append({"kind": "roleplay_map_invalidated", "type": alias, "offset": offset})
         elif alias == "jrj" and (map_id := _map_id(blob)) is not None:
+            if map_id != scan.map_id:
+                scan.storage = None
+                scan.craft = None
             if in_fight:
                 in_fight = False
+                scan.fight_loadouts.clear()
                 scan.fight_map_id = None
                 scan.fight_terrain = None
                 scan.fight_events.append({"kind": "context_creation", "type": alias, "offset": offset, "context": 0})
@@ -635,4 +932,7 @@ def parse_current_build(events, stream_size, packets):
     scan.inventory.objects = list(bag.values())
     scan.inventory.seen_gids = sorted(seen_gids)
     scan.quests.update(active=list(active.values()), completed=[{"quest_id": ident} for ident in sorted(completed)])
+    state.active, state.completed, state.actors = active, completed, actors
+    state.bag, state.seen_gids = bag, seen_gids
+    state.in_fight, state.turn, state.terrain = in_fight, turn, terrain
     return scan

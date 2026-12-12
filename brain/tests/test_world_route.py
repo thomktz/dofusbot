@@ -78,6 +78,19 @@ def test_habitat_route_checks_live_quest_achievement_and_wallet_gates():
     assert route_access_weapons(route, snapshot) is None
 
 
+def test_unfinished_quest_gate_is_a_dependency_not_permission_to_travel():
+    from dofus_brain.world.world_route import route_access_requirements, route_access_weapons
+
+    route = {"steps": [{"criterion": ""}, {"criterion": "(Qf=230|OA=272)"}, {"criterion": "POE960,1"}]}
+    snapshot = {"quests": {"completed": []}}
+    assert route_access_requirements(route, snapshot, plan_quests=True) == (frozenset({960}), frozenset({230}))
+    assert route_access_weapons(route, snapshot) is None
+    snapshot["achievements"] = {"completed": [{"achievement_id": 272}]}
+    assert route_access_requirements(route, snapshot, plan_quests=True) == (frozenset({960}), frozenset())
+    route["steps"].append({"criterion": "CE>0"})
+    assert route_access_requirements(route, snapshot, plan_quests=True) is None
+
+
 def test_batched_hop_counts_preserve_direction_and_split_map_zones(tmp_path):
     graph = _graph()
     graph["m_vertices"]["11"]["2"] = {"m_mapId": 11, "m_zoneId": 2, "m_uid": 4}

@@ -63,6 +63,34 @@ def test_enemy_threat_combines_walk_and_spell_range_with_ap_and_los():
     assert covered[C(10, 0)] == 0
 
 
+def test_self_centered_board_wide_attack_threatens_distant_cells():
+    caster = me_at(C(10, 0))
+    foe = enemy(1, C(5, 0))
+    foe.pm, foe.pa = 0, 6
+    foe.characteristics = {"monster_id": 123}
+    gust = spell(pa=3, lo=0, hi=0, dmg=(20, 20), zone=("circle", 63))
+    book = MonsterBook(attack_models=lambda *_: (gust,))
+    targets = [caster.cell, C(17, 0)]
+
+    threat = ThreatMap.build(G, [foe], set(), {foe.cell}, book, targets, player=caster)
+
+    assert threat.danger == {cell: 40 for cell in targets}
+    assert len(zone_cells(G, foe.cell, foe.cell, gust.zone)) == G.n_cells
+
+
+def test_short_range_area_threat_checks_shape_after_finding_cast_center():
+    caster = me_at(C(7, 0))
+    foe = enemy(1, C(5, 0))
+    foe.pm, foe.pa = 0, 3
+    foe.characteristics = {"monster_id": 123}
+    splash = spell(pa=3, lo=0, hi=0, dmg=(20, 20), zone=("cross", 2))
+    book = MonsterBook(attack_models=lambda *_: (splash,))
+
+    threat = ThreatMap.build(G, [foe], set(), {foe.cell}, book, [caster.cell, C(6, 1)], player=caster)
+
+    assert threat.danger == {caster.cell: 20}
+
+
 def test_kiting_takes_cover_from_an_enemy_aoe_after_shooting():
     caster = me_at(C(10, 0), 3, 2)
     foe = enemy(1, C(7, 0), 100)
@@ -87,6 +115,90 @@ def test_quest_focus_can_move_into_range_instead_of_shooting_a_summon():
     assert solver.plan(fight, 3, 2).casts[0].target_id == summon.id
     plan = solver.plan(fight, 3, 2, focus=target.name)
     assert plan.move_to is not None and plan.casts[0].target_id == target.id
+
+
+def test_live_solver_compares_a_current_aoe_with_a_better_shot_after_walking():
+    caster = me_at(200, 8, 1)
+    enemies = [enemy(index, cell, 60) for index, cell in enumerate((315, 342, 343, 344), 1)]
+    blast = spell(pa=4, lo=4, hi=6, dmg=(100, 100), los=True, zone=("circle", 3))
+    fight = FightState(phase="my_turn", fighters=[caster, *enemies],
+                       targetable_cells=[272, 300])
+    session = FightSession([blast], "ranged")
+    session.start_turn()
+    current = session.plan(G, fight, 8, 0)
+    better = session.plan(G, fight, 8, 1)
+    assert current.move_to is None and current.casts[0].target_cell == 272
+    assert better.move_to == 214 and better.casts[0].target_cell == 300
+    assert len(better.casts[0].value.damage) == 4
+
+
+def test_planning_budget_cuts_off_displacement_search_with_a_usable_plan(monkeypatch):
+    from time import monotonic
+    from types import SimpleNamespace
+    from dofus_brain.skills import combat
+
+    start = monotonic()
+    elapsed = 0.0
+    monkeypatch.setattr(combat, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
+    arrow = spell(pa=2, dmg=(20, 20), effects=[
+        {"kind": "damage", "element": "air", "min": 20, "max": 20},
+        {"kind": "push", "value": 1},
+    ])
+    caster = me_at(C(5, 0), 6, 0)
+    fight = FightState(phase="my_turn", fighters=[caster, enemy(1, C(7, 0)), enemy(2, C(5, 2))])
+    solver = TurnSolver(G, [arrow], planning_budget=0.60)
+    simulate = solver._simulate_displacement_sequence
+
+    def measured_simulation(*args, **kwargs):
+        nonlocal elapsed
+        elapsed += 0.24
+        return simulate(*args, **kwargs)
+
+    monkeypatch.setattr(solver, "_simulate_displacement_sequence", measured_simulation)
+    plan = solver.plan(fight, 6, 0)
+    assert 0 < elapsed <= 0.60
+    assert plan.casts and plan.casts[0].target_id in {"e1", "e2"}
+
+
+def test_threat_timeout_uses_legal_actions_and_respects_cast_caps(monkeypatch):
+    def time_out(*_args, **_kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(ThreatMap, "build", time_out)
+    caster = me_at(C(5, 0), 6, 1)
+    nearest, other = enemy(1, C(7, 0), hp=8), enemy(2, C(5, 3))
+    fight = FightState(phase="my_turn", fighters=[caster, nearest, other])
+    arrow = spell(per_target=1)
+    solver = TurnSolver(G, [arrow], options_per_spell=1)
+
+    plan = solver.plan(fight, 6, 1, per_target_used={(arrow.tracking_key, nearest.id): 1})
+    assert plan.casts[0].target_id == other.id
+    assert "timeout" in plan.why
+
+    plan = solver.plan(fight, 6, 1, refused={(arrow.name, other.cell)},
+                       per_target_used={(arrow.tracking_key, nearest.id): 1})
+    assert not plan.casts
+    assert plan.move_to in G.reachable(caster.cell, 1, set(), {nearest.cell, other.cell})
+    assert plan.move_to != caster.cell
+
+    plan = solver.plan(fight, 0, 0)
+    assert not plan.casts and plan.move_to is None
+
+
+def test_loot_statue_keeps_the_starting_cell_when_a_bigger_aoe_would_break_it():
+    caster = me_at(200, 8, 1)
+    enemies = [enemy(index, cell, 60) for index, cell in enumerate((315, 342, 343, 344), 1)]
+    blast = spell(pa=4, lo=4, hi=6, dmg=(100, 100), los=True, zone=("circle", 3))
+    fight = FightState(phase="my_turn", fighters=[caster, *enemies],
+                       targetable_cells=[272, 300])
+    session = FightSession([blast], "ranged")
+    session.start_turn()
+    session.challenge_reward = "drop"
+    session.challenge_turn_start = caster.cell
+    session.challenges = [{"name": "Statue", "state": 2, "drop_bonus": 110}]
+    plan = session.plan(G, fight, 8, 1)
+    assert plan.move_to is None and plan.move_after is None
+    assert plan.casts and plan.casts[0].target_cell == 272
 
 
 def test_reactive_summons_have_a_swap_landing_and_lethal_movement_range():
@@ -188,6 +300,17 @@ def test_aoe_search_never_targets_cells_outside_known_fight_terrain():
     assert options and {option.target_cell for option in options} == {mob.cell}
     fight.targetable_cells = []
     assert not solver._options(caster, caster.cell, fight, set(), {mob.cell}, 0, set(), [aoe])
+
+
+def test_aoe_search_does_not_rank_a_friendly_beacon_as_the_primary_target():
+    caster, mob = me_at(C(5, 0)), enemy(1, C(8, 0))
+    beacon = Fighter("beacon", "Balise de Survie", "ally", False, C(7, 0), 400, 465)
+    aoe = spell(zone=("circle", 1), los=False)
+    fight = FightState(phase="my_turn", fighters=[caster, mob, beacon],
+                       targetable_cells=[mob.cell, beacon.cell])
+    solver = TurnSolver(G, [aoe])
+    options = solver._options(caster, caster.cell, fight, set(), {mob.cell, beacon.cell}, 0, set(), [aoe])
+    assert {option.target_cell for option in options} == {mob.cell}
 
 
 def test_zone_cross_line_cone_follow_cast_direction():
@@ -600,6 +723,25 @@ def test_observed_current_mp_and_local_spend_are_not_double_counted():
     assert session.remaining_points(6, 3, pa_current=6, pm_current=0) == (6, 0)
 
 
+def test_nomade_can_spend_an_mp_restored_mid_turn_after_spending_the_opening_budget():
+    from dofus_brain.skills.combat import observed_turn_point_gains
+
+    events = [
+        {"kind": "turn_marker", "turn": 8, "actor_id": 42},
+        {"kind": "fighter_stats_update", "actor_id": 42, "pm_current": 0},
+        {"kind": "fighter_stats_update", "actor_id": 42, "pm_current": 1},
+    ]
+    session = FightSession([spell()], "ranged")
+    session.start_turn(pa_current=9, pm_current=2)
+    session.record_move(2)
+    gains = observed_turn_point_gains(events, 42, 8)
+    assert gains == {"pa": 0, "pm": 1}
+    assert session.remaining_points(9, 3, pm_current=1, pm_gained=gains["pm"]) == (9, 1)
+    session.record_move(1)
+    assert session.remaining_points(9, 3, pm_current=1, pm_gained=gains["pm"]) == (9, 0)
+    assert not observed_turn_point_gains([*events, {"kind": "turn_end", "actor_id": 42}], 42, 8)
+
+
 def test_challenge_value_considers_current_health_and_danger():
     from dofus_brain.skills.combat import _position_penalty
     # The recorded Zombie failure traded a 35-point challenge for avoiding
@@ -617,6 +759,20 @@ def test_live_session_kites_when_equal_threat_cells_are_available():
     assert plan.move_to is None and plan.casts
     assert plan.move_after is not None
     assert G.distance(plan.move_after, e) > G.distance(me, e)
+
+
+@pytest.mark.parametrize("enemy_pm, expected", [(5, 272), (0, None)])
+def test_ranged_turn_finishes_out_of_tackle_and_stays_put_if_already_safe(enemy_pm, expected):
+    # Post-cast geometry from the recorded Crâ walk 316 → 330 → 345.
+    # 345 is adjacent to the enemy at 358. The other route opens distance.
+    walkable = {272, 287, 301, 316, 330, 345, 358}
+    summon = enemy(12, 358, 340)
+    summon.pm = enemy_pm
+    fight = FightState(phase="my_turn", fighters=[me_at(316, 0, 3), summon],
+                       targetable_cells=list(walkable))
+    plan = FightSession([BOW], "ranged").plan(G, fight, 0, 3, position_only=True)
+    assert plan.move_to == expected
+    assert not plan.casts
 
 
 def test_spell_sight_uses_map_los_not_walkability():
@@ -660,6 +816,25 @@ def test_self_buff_is_valid_without_enemy_on_caster_cell():
     assert live_cast_target_valid(G, plan.casts[0], me, fight.fighters)
     plan.casts[0].target_cell = opponent.cell
     assert not live_cast_target_valid(G, plan.casts[0], me, fight.fighters)
+
+
+@pytest.mark.parametrize("mask, accepted", [("a,A", False), ("A", True)])
+def test_direct_damage_mask_blocks_a_cast_on_an_enemy_next_to_an_ally(mask, accepted):
+    from dofus_brain.skills.combat import PlannedCast, live_cast_target_valid
+    from dofus_brain.skills.fight import _model_live_offensive_spell
+
+    details = {"name": "Cross attack", "ap_cost": 4, "min_range": 5, "range": 8, "effects": [
+        {"action_id": 99, "min": 25, "max": 27, "target_mask": mask, "triggers": "I",
+         "zone": {"shape": 88, "param1": 1, "param2": 0}},
+    ]}
+    caster = me_at(299)
+    ally = Fighter("cra", "Crâ", "ally", cell=345, hp=1223)
+    summon = enemy(12, 358, 340)
+    model = _model_live_offensive_spell(details, "1")
+    cast = PlannedCast(model, summon.cell, summon.id, 0)
+    assert live_cast_target_valid(G, cast, caster, [caster, ally, summon]) is accepted
+    ally.cell = 316
+    assert live_cast_target_valid(G, cast, caster, [caster, ally, summon])
 
 
 def test_solver_resistances_change_the_choice():

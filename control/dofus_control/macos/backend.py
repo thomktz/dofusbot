@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Any, Callable
 
 import numpy as np
@@ -91,14 +92,56 @@ class MacBackend:
     def mouse_position(self) -> tuple[float, float]:
         return events.mouse_position()
 
-    def post_mouse(self, kind: str, x: float, y: float, button: str = "left", click_state: int = 1) -> None:
-        events.post_mouse(kind, x, y, button, click_state)
+    def post_mouse(self, kind: str, x: float, y: float, button: str = "left", click_state: int = 1, *, flags: int = 0) -> None:
+        events.post_mouse(kind, x, y, button, click_state, flags=flags)
 
     def post_key(self, keycode: int, down: bool, flags: int = 0, char: str | None = None) -> None:
         events.post_key(keycode, down, flags, char)
 
     def post_text(self, text: str, down: bool) -> None:
         events.post_text(text, down)
+
+    @contextmanager
+    def temporary_pasteboard(self, text: str):
+        """Preserve all clipboard items and respect concurrent clipboard writes."""
+        import AppKit
+
+        board = AppKit.NSPasteboard.generalPasteboard()
+        if board is None:
+            yield False
+            return
+        saved = []
+        size = 0
+        original_count = board.changeCount()
+        for item in board.pasteboardItems() or ():
+            copy = AppKit.NSPasteboardItem.alloc().init()
+            for kind in item.types():
+                data = item.dataForType_(kind)
+                if data is None or (size := size + data.length()) > 16 * 1024 * 1024:
+                    yield False
+                    return
+                if not copy.setData_forType_(data, kind):
+                    yield False
+                    return
+            saved.append(copy)
+        if board.changeCount() != original_count:
+            yield False
+            return
+        pasted_item = AppKit.NSPasteboardItem.alloc().init()
+        if not pasted_item.setString_forType_(text, AppKit.NSPasteboardTypeString):
+            yield False
+            return
+        board.clearContents()
+        pasted = board.writeObjects_([pasted_item])
+        our_count = board.changeCount()
+        try:
+            yield bool(pasted)
+        finally:
+            if (board.changeCount() == our_count
+                    and (not pasted or board.stringForType_(AppKit.NSPasteboardTypeString) == text)):
+                board.clearContents()
+                if saved and not board.writeObjects_(saved):
+                    log.warning("could not restore the previous clipboard contents")
 
     def post_scroll(self, x: float, y: float, lines: int) -> None:
         events.post_scroll(x, y, lines)

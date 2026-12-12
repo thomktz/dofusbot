@@ -113,6 +113,16 @@ def test_gathering_dependencies_share_one_map_visit():
     assert plan["batch"]["map_hops"] == 4
 
 
+def test_training_recipe_can_farm_an_observed_drop_before_crafting():
+    location = {"map_id": 3, "region": "Champs", "evidence": "observed_drop_habitat",
+                "drop_rate": .5, "monster_ids": [970], "required_weapon_gid": 1934}
+    plan = _plan({2: 3}, recipes=[_recipe(90, 2, 2, 5, {70: 1})],
+                 hunt_sources=lambda gid: [location] if gid == 70 else [])
+    hunt, craft = plan["batch"]["steps"]
+    assert hunt["type"] == "hunt" and hunt["location"] == location and hunt["quantity"] == 1
+    assert craft["type"] == "craft" and craft["item_id"] == 90
+
+
 def test_unassigned_asset_cell_only_resolves_on_a_single_zone_map():
     hub = object.__new__(Hub)
     hub._map_assets = SimpleNamespace(linked_zone=lambda *_: 0)

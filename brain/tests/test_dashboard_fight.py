@@ -66,7 +66,8 @@ def test_native_spell_accepts_summon_in_live_roster_and_rejects_moved_target(app
     assert not actions
 
 
-def test_stale_spell_releases_confirmation_and_replans_without_disabling_combat(app, monkeypatch):
+@pytest.mark.parametrize("turn_already_advanced", [False, True])
+def test_stale_spell_releases_confirmation_and_replans_without_disabling_combat(app, monkeypatch, turn_already_advanced):
     from dofus_brain.server import StaleCombatCast
 
     dashboard, _ = app
@@ -79,6 +80,8 @@ def test_stale_spell_releases_confirmation_and_replans_without_disabling_combat(
     monkeypatch.setattr(hub, "_schedule_auto_fight", lambda: wakes.append(account not in hub._native_pending))
 
     async def stale():
+        if turn_already_advanced:
+            hub._native_pending.pop(account)
         raise StaleCombatCast("the target moved")
 
     async def exercise():

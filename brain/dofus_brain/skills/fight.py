@@ -116,14 +116,14 @@ def _model_live_offensive_spell(details: dict, key: str, *, enemy_threat: bool =
     turned into tactical predictions. A spell whose damage uses mixed or
     unsupported zones cannot be represented by our one-zone model yet.
     """
-    from .spellmodel import Effect, SpellModel, Targeting, Zone
+    from .spellmodel import ASSET_ZONE_SHAPES, Effect, SpellModel, Targeting, Zone, direct_friendly_damage_zones
 
     name = details.get("name")
     pa, lo, hi = details.get("ap_cost"), details.get("min_range"), details.get("range")
     if not name or details.get("states_criterion") or not all(isinstance(v, int) for v in (pa, lo, hi)) or pa <= 0 or lo < 0 or hi < lo:
         return None
     elements = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral"}
-    shapes = {80: "single", 84: "perpendicular", 88: "cross", 67: "circle"}
+    shapes = ASSET_ZONE_SHAPES
     effects = []
     modelled_actions: set[int] = set()
     zone = None
@@ -198,6 +198,7 @@ def _model_live_offensive_spell(details: dict, key: str, *, enemy_threat: bool =
                       crit=max(0.0, min(1.0, float(details.get("critical_hit_probability") or 0) / 100)),
                       spell_id=int(details["spell_id"]) if details.get("spell_id") is not None else None,
                       initial_cooldown=max(0, int(details.get("initial_cooldown") or 0)),
+                      friendly_damage_zones=direct_friendly_damage_zones(details),
                       unmodelled_effects=tuple(sorted({raw["action_id"] for raw in raw_effects
                           if isinstance(raw, dict) and isinstance(raw.get("action_id"), int)
                           and raw["action_id"] not in modelled_actions})))
@@ -243,6 +244,7 @@ def live_spell_models(models: list, spells: list[dict], shortcuts: list[dict], k
     when provided, never treat an absent/unavailable entry as learned.
     """
     from ..textnorm import norm
+    from .spellmodel import direct_friendly_damage_zones
 
     learned = {norm(str(spell.get("name") or "")): spell for spell in spells
                if spell.get("name") and spell.get("available") is not False}
@@ -323,7 +325,8 @@ def live_spell_models(models: list, spells: list[dict], shortcuts: list[dict], k
                         value = effect.value
                     effects[index] = replace(effect, value=value, turns=1)
             updates = {"key": str(keys[slot]), "targeting": targeting, "effects": effects,
-                       "spell_id": int(details["spell_id"])}
+                       "spell_id": int(details["spell_id"]),
+                       "friendly_damage_zones": direct_friendly_damage_zones(live if live and live.get("effects") else details)}
             if isinstance(details.get("critical_hit_probability"), (int, float)):
                 updates["crit"] = max(0.0, min(1.0, float(details["critical_hit_probability"]) / 100))
             if isinstance(details.get("ap_cost"), int) and details["ap_cost"] > 0:

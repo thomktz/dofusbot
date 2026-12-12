@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from itertools import chain, repeat
 
 import pytest
 from types import SimpleNamespace
@@ -12,26 +13,125 @@ from dofus_brain.world.state import WorldState
 from dofus_brain.world.world_route import autotravel_destination, transition_corridor
 
 
-def test_autotravel_stops_before_a_special_crossing_and_preserves_exact_map():
+def test_autotravel_can_take_a_zaap_but_preserves_gates_and_exact_map():
     positions = {map_id: {"x": map_id, "y": -3, "world_map": 1} for map_id in range(1, 7)}
     assets = SimpleNamespace(position=positions.get, positions_at=lambda x, y: [
         (ident, pos) for ident, pos in positions.items() if (pos["x"], pos["y"]) == (x, y)
     ])
-    graph = SimpleNamespace(zones=lambda _: {1}, surface_reachable=lambda *_: False)
+    graph = SimpleNamespace(zones=lambda _: {1})
     steps = [{"from_map_id": n, "to_map_id": n + 1, "type": 1, "direction": 0, "skill_id": 0, "criterion": ""}
              for n in range(1, 6)]
     assert autotravel_destination({"steps": steps}, assets, graph, 3) == (6, 6, -3)
     steps[3]["type"] = 32
-    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (4, 4, -3)
-    graph.surface_reachable = lambda *_: True
     assert autotravel_destination({"steps": steps}, assets, graph, 3) == (6, 6, -3)
-    graph.surface_reachable = lambda *_: False
+    steps[3]["criterion"] = "OA=388&PK>99"
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (6, 6, -3)
+    steps[3]["type"] = 1
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (4, 4, -3)
+    steps[3]["type"] = 32
+    steps[3]["criterion"] = "Qf=230"
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (4, 4, -3)
+    completed = {"quests": {"completed": [{"quest_id": 230}]}}
+    assert autotravel_destination({"steps": steps}, assets, graph, 3, snapshot=completed) == (6, 6, -3)
+    steps[3]["criterion"] = ""
+    positions[6]["world_map"] = -1
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (4, 4, -3)
     positions[99] = dict(positions[4])
     assert autotravel_destination({"steps": steps}, assets, graph, 3) is None
     positions[99]["world_map"] = 2
     assert autotravel_destination({"steps": steps}, assets, graph, 3) == (4, 4, -3)
     assert autotravel_destination({"steps": steps[:2]}, assets, graph, 3) is None
     assert autotravel_destination({"steps": steps}, assets, SimpleNamespace(zones=lambda _: {1, 2}), 3) is None
+
+    positions[6]["world_map"] = 10
+    positions[100] = {**positions[6], "world_map": 1}
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (6, 6, -3)
+    positions[101] = dict(positions[6])
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) is None
+
+
+def test_autotravel_prefers_verified_approach_to_an_ambiguous_endpoint():
+    positions = {map_id: {"x": map_id, "y": -3, "world_map": 1} for map_id in range(1, 7)}
+    positions[99] = dict(positions[6])
+    assets = SimpleNamespace(position=positions.get, positions_at=lambda x, y: [
+        (ident, pos) for ident, pos in positions.items() if (pos["x"], pos["y"]) == (x, y)
+    ])
+    graph = SimpleNamespace(zones=lambda _: {1})
+    steps = [{"from_map_id": n, "to_map_id": n + 1, "type": 1, "direction": 0, "skill_id": 0, "criterion": ""}
+             for n in range(1, 6)]
+    steps[1]["type"] = 32
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (5, 5, -3)
+
+
+def test_regional_return_uses_a_verified_alternative_to_committed_walking_route():
+    hub = object.__new__(Hub)
+    hub._active_profile_id = "cra1"
+    hub.cfg = {"autotravel_min_hops": 3}
+    hub._game_data = SimpleNamespace(region_scope=lambda _: {"found": True, "map_ids": [5, 9]})
+    positions = {map_id: {"x": map_id, "y": 2, "world_map": 1} for map_id in range(1, 10)}
+    positions[10] = dict(positions[5])
+    hub._map_assets = SimpleNamespace(position=positions.get, positions_at=lambda x, y: [
+        (ident, pos) for ident, pos in positions.items() if (pos["x"], pos["y"]) == (x, y)
+    ])
+    hub._world_routes = SimpleNamespace(zones=lambda _: {1})
+
+    def route(target, result):
+        steps = [{"from_map_id": n, "to_map_id": n + 1, "type": 32, "direction": 0,
+                  "skill_id": 0, "criterion": ""} for n in range(1, target)]
+        return {"found": True, "hops": len(steps), "steps": steps, "execution": {"ready": True}}
+
+    hub.world_route_payload = route
+    live = {"map_id": 1, "flow": {"client_port": 122}, "character": {"entity_id": 9}}
+    job = {"region": "Test region", "target_kind": "monster", "regional_target_map": 5}
+    assert hub._farm_region_target(job, live)[0] == 9
+    assert job["regional_target_map"] == 9
+
+
+def test_autotravel_uses_exact_outdoor_entrance_of_an_interior_destination():
+    positions = {map_id: {"x": map_id, "y": -3, "world_map": 1} for map_id in range(1, 7)}
+    positions[6] = {**positions[5], "world_map": -1}
+    assets = SimpleNamespace(position=positions.get, positions_at=lambda x, y: [
+        (ident, pos) for ident, pos in positions.items() if (pos["x"], pos["y"]) == (x, y)
+    ])
+    graph = SimpleNamespace(zones=lambda _: {1, 2})
+    steps = [{"from_map_id": n, "to_map_id": n + 1, "type": 32, "direction": 0, "skill_id": 184, "criterion": ""}
+             for n in range(1, 6)]
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) == (5, 5, -3)
+    positions[99] = dict(positions[5])
+    assert autotravel_destination({"steps": steps}, assets, graph, 3) is None
+
+
+def test_autotravel_runs_before_an_unavailable_first_crossing_and_then_respects_cooldown():
+    hub = object.__new__(Hub)
+    hub._active_profile_id = "cra1"
+    hub.cfg = {"autotravel_min_hops": 8}
+    live = {"map_id": 1, "flow": {"client_port": 122}, "character": {"entity_id": 9}}
+    hub._selected_result = lambda: live
+    hub._managed_socket_ready = lambda: False
+    positions = {map_id: {"x": map_id, "y": 17, "world_map": 1} for map_id in range(1, 10)}
+    hub._map_assets = SimpleNamespace(position=positions.get, positions_at=lambda x, y: [(x, positions[x])])
+    hub._world_routes = SimpleNamespace(zones=lambda _: {1})
+    steps = [{"from_map_id": n, "to_map_id": n + 1, "type": 32, "direction": 0, "skill_id": 0,
+              "criterion": "", "cell_id": 80, "id": n}
+             for n in range(1, 9)]
+    route = {"found": True, "steps": steps, "execution": {"ready": False, "reason": "ferry not in view"}}
+    hub.world_route_payload = lambda _target: route
+
+    def queue(action, operation, reason, expectation):
+        operation.close()
+        return expectation
+
+    hub._queue_native_ui_action = queue
+    request = hub.start_world_navigation(9)
+    assert request["map_id"] == 9 and request["client_travel"]["coords"] == [9, 17]
+    hub._client_travel_cooldowns = {"cra1": (122, float("inf"))}
+    with pytest.raises(ValueError, match="ferry not in view"):
+        hub.start_world_navigation(9)
+    route["execution"] = {"ready": True, "kind": "map_key",
+                          "map_change": {"expected_map_id": 2, "direction": "right"}}
+    request = hub.start_world_navigation(9)
+    assert request["map_id"] == 2 and request["target_map_id"] == 9
+    assert request["map_key_direction"] == "right" and "client_travel" not in request
 
 
 def test_autotravel_renews_on_real_hops_and_confirms_exact_same_flow_destination(monkeypatch):
@@ -55,6 +155,7 @@ def test_autotravel_renews_on_real_hops_and_confirms_exact_same_flow_destination
 
 @pytest.mark.parametrize("focus,leave_departure", [
     ([False, True], False), ([True], False), ([False, False], False), ([False, True], True), ([None], False),
+    ([False, False, True], False),
 ])
 def test_autotravel_submits_only_with_focus_and_same_departure_context(focus, leave_departure):
     hub = object.__new__(Hub)
@@ -66,46 +167,79 @@ def test_autotravel_submits_only_with_focus_and_same_departure_context(focus, le
     result = {"map_id": 40, "flow": {"client_port": 123}, "character": {"entity_id": 7}}
     hub._selected_result = lambda: result
     commands = []
-    frames = iter(focus)
+    frames = chain(focus, repeat(focus[-1]))
 
     async def chat_focused():
         return next(frames)
 
+    async def chat_state():
+        focused = await chat_focused()
+        return (focused, 100, 940) if focused is not None else None
+
     async def execute(action):
-        commands.append(action.get("key") or action.get("text"))
+        commands.append(action.get("key") or action.get("text") or action["kind"])
         if leave_departure and action["kind"] == "type":
             result["map_id"] = 41
         return True
 
     hub._execute_profile_action = execute
+    hub._chat_input_state = chat_state
     hub._chat_input_focused = chat_focused
+    released = []
+
+    async def release(initial, scope):
+        released.append(scope)
+
+    hub._release_travel_chat = release
     travel = {"submitted": False}
     if leave_departure:
         with pytest.raises(ValueError, match="departure context changed"):
             asyncio.run(hub._start_client_travel(dict(result), -5, 18, travel))
     elif focus[-1] is not True:
-        with pytest.raises(ValueError, match="confirm chat focus"):
+        with pytest.raises(ValueError, match="visible chat input|confirm chat focus"):
             asyncio.run(hub._start_client_travel(result, -5, 18, travel))
     else:
         asyncio.run(hub._start_client_travel(result, -5, 18, travel))
-    expected = ["space"] if focus[0] is False else []
+    expected = ["enter"] if focus[0] is False else []
+    if focus[0] is False and focus[1] is False:
+        expected += ["click"]
     if focus[-1] is True:
         expected += ["a", "/travel -5,18"]
         if not leave_departure:
             expected += ["enter"]
     assert commands == expected
-    assert travel["submitted"] == ("enter" in expected)
+    assert travel["submitted"] == (focus[-1] is True and not leave_departure)
+    assert released == ([("cra1", 0)] if travel["submitted"] else [])
+
+
+@pytest.mark.parametrize("new_flow,in_fight,expected", [(123, False, True), (124, False, False), (123, True, False)])
+def test_post_travel_chat_release_accepts_a_new_map_in_the_same_session(new_flow, in_fight, expected):
+    hub = object.__new__(Hub)
+    hub._active_profile_id = "cra1"
+    hub.account_manager = SimpleNamespace(active_account_id=0)
+    initial = {"map_id": 10, "flow": {"client_port": 123}, "character": {"entity_id": 5}}
+    live = {**initial, "map_id": 20, "flow": {"client_port": new_flow}, "fight": {"active": in_fight}}
+    hub._selected_result = lambda: live
+    released = []
+
+    async def release(state, scope):
+        released.append((state["map_id"], scope))
+
+    hub._release_chat_input = release
+    asyncio.run(hub._release_travel_chat(initial, ("cra1", 0)))
+    assert released == ([(20, ("cra1", 0))] if expected else [])
 
 
 @pytest.mark.parametrize("focus,escape,blocked", [
     ([True, False], True, False), ([False], False, False), ([True, True], True, True), ([None], False, True),
+    ([True, True, None, False], True, False),
 ])
 def test_map_keyboard_input_only_defocuses_a_confirmed_chat_field(focus, escape, blocked):
     hub = object.__new__(Hub)
     hub._active_profile_id = "cra1"
     hub.account_manager = SimpleNamespace(active_account_id=0)
     hub._selected_result = lambda: {}
-    frames = iter(focus)
+    frames = chain(focus, repeat(focus[-1]))
     keys = []
 
     async def chat_focused():
@@ -125,16 +259,21 @@ def test_map_keyboard_input_only_defocuses_a_confirmed_chat_field(focus, escape,
     assert keys == (["escape"] if escape else [])
 
 
-@pytest.mark.parametrize("shade,expected", [((182, 179, 230), True), ((67, 67, 89), False)])
-def test_chat_focus_requires_both_rails_of_the_visible_input(shade, expected):
+@pytest.mark.parametrize("top,bottom,expected", [
+    ((182, 179, 230), (182, 179, 230), True),
+    ((67, 67, 89), (65, 65, 87), False),
+    ((102, 101, 131), (101, 100, 130), False),
+    ((33, 33, 44), (33, 33, 44), None),
+])
+def test_chat_focus_requires_both_rails_of_the_visible_input(top, bottom, expected):
     import numpy as np
 
     from dofus_brain.perception.chat_focus import chat_input_focused
 
     image = np.zeros((959, 1153, 3), dtype=np.uint8)
-    image[938, 30:216, :] = shade
+    image[938, 30:216, :] = top
     assert chat_input_focused(image) is None
-    image[957, 30:216, :] = shade
+    image[957, 30:216, :] = bottom
     assert chat_input_focused(image) is expected
 
 
@@ -205,7 +344,7 @@ def test_corridor_click_hands_off_to_verified_portal_after_the_last_cell(lands_a
     hub._selected_result = lambda: live
     actions = []
 
-    async def click(cell, _reason, *, clear_player, inset=(0.0, 0.0)):
+    async def click(cell, _reason, *, clear_player, try_visible_insets, inset=(0.0, 0.0)):
         assert not clear_player
         actions.append(cell)
         live["character"]["cell"] = 529 if cell == 515 and lands_ahead else cell
@@ -241,7 +380,7 @@ def test_corridor_step_retries_once_then_accepts_automatic_arrival(monkeypatch):
         nonlocal elapsed
         elapsed += 1
 
-    async def click(cell, _reason, *, clear_player, inset=(0.0, 0.0)):
+    async def click(cell, _reason, *, clear_player, try_visible_insets, inset=(0.0, 0.0)):
         assert not clear_player
         actions.append(cell)
         if len(actions) == 2:
@@ -267,7 +406,7 @@ def test_corridor_reverse_aim_stays_on_path_while_avoiding_click_intercepts(star
     hub._selected_result = lambda: live
     actions = []
 
-    async def click(cell, _reason, *, clear_player, inset=(0.0, 0.0)):
+    async def click(cell, _reason, *, clear_player, try_visible_insets, inset=(0.0, 0.0)):
         actions.append((cell, inset))
         live["character"]["cell"] = cell
 
@@ -331,6 +470,58 @@ def test_recovery_excludes_wrong_portal_arrival_before_replanning():
         await asyncio.wait_for(replanned.wait(), timeout=1)
         assert run.state == "running"
         assert edge in run.job_spec["blocked_click_transitions"]
+
+    asyncio.run(exercise())
+
+
+def test_farming_recovery_releases_destination_beyond_unconfirmed_corridor():
+    async def exercise():
+        from types import SimpleNamespace
+
+        hub = object.__new__(Hub)
+        hub.loop = asyncio.get_running_loop()
+        hub._active_profile_id = "cra1"
+        hub.account_manager = SimpleNamespace(active_account_id=0)
+        run = AgentGoalRun(0, "Farm small packs", job_kind="farming", state="waiting_confirmation",
+                           job_spec={"target_kind": "monster", "regional_target_map": 12})
+        hub._agent_goals = {0: run}
+        hub._client_ui_observations = {}
+        hub._client_ui_pixels = {}
+        hub._recovery_guard = SimpleNamespace(clear=lambda _: None)
+        hub._account_scheduler = SimpleNamespace(request=lambda _: None)
+        hub._agent_goal_store = SimpleNamespace(save=lambda _: None)
+        hub._world_routes = SimpleNamespace(outgoing=lambda _: ())
+        hub.bus = SimpleNamespace(log=lambda *_: None)
+        hub.agent_goal_payload = lambda _: {}
+        hub.broadcast = lambda *_: None
+        hub.action_status_payload = lambda: {"idle": True}
+        hub._selected_result = lambda: {"map_id": 10, "character": {"entity_id": 5},
+                                         "flow": {"client_port": 123}}
+        hub.agent = SimpleNamespace(ctl=SimpleNamespace(capture=lambda: None))
+        hub.world_route_payload = lambda *_: {"found": False}
+        edge = "10:11:44:1234"
+        pending = NativePendingAction("navigate_to_map", {
+            "map_id": 11, "source_map_id": 10, "target_map_id": 12,
+            "click_transition": edge, "surveyed_portal_corridor": True,
+        }, {"map_id": 10, "character_id": 5, "client_port": 123})
+        replanned = asyncio.Event()
+
+        async def screenshot(*args, **kwargs):
+            return None
+
+        async def advance(_):
+            replanned.set()
+
+        hub._save_failure_screenshot = screenshot
+        hub._advance_agent_goal = advance
+        assert hub._schedule_world_input_recovery(
+            0, "cra1", pending, error="the game did not confirm corridor cell 33 after alternate tile clicks")
+        await hub._world_recovery_tasks[0]
+        await asyncio.wait_for(replanned.wait(), timeout=1)
+        assert run.state == "running"
+        assert edge in run.job_spec["blocked_click_transitions"]
+        assert "10:11" in run.job_spec["blocked_farm_transitions"]
+        assert "regional_target_map" not in run.job_spec
 
     asyncio.run(exercise())
 

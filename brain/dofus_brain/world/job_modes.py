@@ -31,7 +31,7 @@ _LOCATION_END = r"(?=\s+(?:for|pendant|during)\b|[,.!?;]|$)"
 def validated_farming_limits(value: dict[str, Any]) -> dict[str, int | None]:
     """Validate user-entered limits before either applying or queueing them."""
     keys = ("min_level", "max_level", "min_size", "max_size")
-    if not isinstance(value, dict) or set(value) != set(keys):
+    if not isinstance(value, dict) or set(value) - {"fight_hp_percent"} != set(keys):
         raise ValueError("provide minimum and maximum group levels and pack sizes")
     result = {}
     for key in keys:
@@ -43,11 +43,18 @@ def validated_farming_limits(value: dict[str, Any]) -> dict[str, int | None]:
     for low, high in (("min_level", "max_level"), ("min_size", "max_size")):
         if result[low] is not None and result[high] is not None and result[low] > result[high]:
             raise ValueError(f"{low} cannot exceed {high}")
+    if "fight_hp_percent" in value:
+        hp = value["fight_hp_percent"]
+        if type(hp) is not int or not 1 <= hp <= 100:
+            raise ValueError("Fight health threshold must be a whole percentage from 1 to 100")
+        result["fight_hp_percent"] = hp
     return result
 
 
 def apply_farming_limits(spec: dict[str, Any], limits: dict[str, Any], character_level: int | None = None) -> None:
     limits = validated_farming_limits(limits)
+    if "fight_hp_percent" in limits:
+        spec["fight_hp_percent"] = limits["fight_hp_percent"]
     for source, destination in (("min_level", "user_min_total_level"), ("max_level", "user_max_total_level"),
                                 ("min_size", "user_min_pack_size"), ("max_size", "user_max_pack_size"),
                                 ("min_size", "min_pack_size"), ("max_size", "max_pack_size")):
@@ -266,6 +273,7 @@ def farming_job_spec(goal: str, *, now: int | None = None) -> dict[str, Any]:
         "monster": requested_monster(goal) if mob_mode else None,
         "region": region,
         "duration_minutes": duration_minutes,
+        "fight_hp_percent": 95 if re.search(r"\bfast[ -]farm(?:ing)?\b", text) else 100,
         "started_at": started_at,
         # Dynamic sightings, visit timestamps and readiness are deliberately
         # stored inside the durable job contract.  A backend restart must not

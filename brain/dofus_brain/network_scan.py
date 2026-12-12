@@ -10,6 +10,7 @@ import struct
 import json
 import socket
 from collections import deque
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,8 @@ class NetworkCharacter:
     entity_id: int | None = None
     cell: int | None = None
     server_id: int | None = None
+    breed_id: int | None = None
+    appearance_skins: list[int] = field(default_factory=list)
     characteristics: dict[str, int] = field(default_factory=dict)
 
 
@@ -177,6 +180,10 @@ class CapturedFlow:
     client_stream: bytes
     packets: int
     first_seen_order: int = 0
+    zone_bonus_receipt: tuple[int, float] | None = None
+
+
+_ZONE_BONUS_ENVELOPE = b"\x0a\x13type.ankama.com/mcr"
 
 
 class IncrementalCaptureFlows:
@@ -274,7 +281,7 @@ class IncrementalCaptureFlows:
             dirty = True
         return dirty
 
-    def _consume(self, packet: bytes) -> None:
+    def _consume(self, packet: bytes, received_at: float | None = None) -> None:
         if len(packet) < 54:
             return
         ethertype = struct.unpack_from("!H", packet, 12)[0]
@@ -317,7 +324,17 @@ class IncrementalCaptureFlows:
             self._flows[key] = record
         direction = "server" if server_to_client else "client"
         record["packets"] += 1
+        previous_size = len(record["server"]) if server_to_client else 0
+        previous_base = (record["server_end"] or 0) - previous_size
         if self._append(record, direction, seq, payload):
+            if server_to_client and received_at is not None:
+                stream = record["server"]
+                if previous_size and record["server_end"] - len(stream) != previous_base:
+                    record.pop("zone_bonus_receipt", None)
+                else:
+                    offset = stream.rfind(_ZONE_BONUS_ENVELOPE, max(0, previous_size - len(_ZONE_BONUS_ENVELOPE) + 1))
+                    if offset >= 0:
+                        record["zone_bonus_receipt"] = (offset, received_at)
             self.changed = True
             self.changed_client_ports.add(int(client_port))
 
@@ -346,14 +363,14 @@ class IncrementalCaptureFlows:
                 header = fh.read(16)
                 if not header or len(header) < 16:
                     break
-                _, _, caplen, _ = struct.unpack(self._endian + "IIII", header)
+                sec, usec, caplen, _ = struct.unpack(self._endian + "IIII", header)
                 packet = fh.read(caplen)
                 if len(packet) < caplen:
                     # tcpdump may be halfway through writing the final record.
                     fh.seek(record_at)
                     break
                 self._offset = record_at + 16 + caplen
-                self._consume(packet)
+                self._consume(packet, sec + usec / 1_000_000)
         # The monitor retains its last decoded snapshot if no Dofus payload
         # arrived.  Avoid copying an ever-growing TCP stream three times per
         # second on those idle ticks.
@@ -365,7 +382,7 @@ class IncrementalCaptureFlows:
         """Materialize retained streams for newly identified sockets without waiting for another packet."""
         return [CapturedFlow(client_host, client_port, server_host, server_port,
                              bytes(record["server"]), bytes(record["client"]), int(record["packets"]),
-                             int(record["first_seen_order"]))
+                             int(record["first_seen_order"]), record.get("zone_bonus_receipt"))
                 for (client_host, client_port, server_host, server_port), record in sorted(self._flows.items())
                 if client_ports is None or client_port in client_ports]
 
@@ -583,6 +600,7 @@ class NetworkScan:
     fight_map_id: int | None = None
     fight_events: list[dict[str, Any]] = field(default_factory=list)
     fight_cast_requests: list[dict[str, int]] = field(default_factory=list)
+    movement_request_offset: int | None = None
     map_id: int | None = None
     map_events: list[dict[str, Any]] = field(default_factory=list)
     interactives: list[dict[str, Any]] = field(default_factory=list)
@@ -593,15 +611,18 @@ class NetworkScan:
     market: dict[str, Any] = field(default_factory=dict)
     jobs: list[NetworkJob] = field(default_factory=list)
     profession_events: list[dict[str, Any]] = field(default_factory=list)
+    forgemage_result: dict[str, Any] | None = None
     dialog: NetworkDialog | None = None
     craft: dict[str, Any] | None = None
     storage: dict[str, Any] | None = None
     spells: list[dict[str, Any]] = field(default_factory=list)
     shortcuts: list[dict[str, Any]] = field(default_factory=list)
+    fight_loadouts: dict[int, dict[str, Any]] = field(default_factory=dict)
     quests: dict[str, Any] = field(default_factory=lambda: {"active": [], "completed": [], "snapshot_observed": False})
     achievements: dict[str, list[dict[str, Any]]] = field(default_factory=lambda: {"detailed": [], "completed": []})
     protocol_version: str = "3.7"
     fight_terrain: dict[str, Any] | None = None
+    zone_bonuses: dict[str, Any] | None = None
 
 
 def _varint(buf: bytes, i: int) -> tuple[int, int]:
@@ -1592,13 +1613,15 @@ def _map_events(stream: bytes) -> tuple[int | None, list[dict[str, Any]], list[d
     return map_id, events, interactives, stated
 
 
-def _any_events(stream: bytes, packet_type: bytes | None = None, *, complete_only: bool = False) -> list[tuple[int, str, bytes]]:
+def _any_events(stream: bytes, packet_type: bytes | None = None, *, complete_only: bool = False,
+                after_offset: int = -1) -> list[tuple[int, str, bytes]]:
     """Return typed Any payloads in wire order, retaining their stream offset."""
     out: list[tuple[int, str, bytes]] = []
     alias = rb"([A-Za-z0-9]+)" if packet_type is None else b"(" + re.escape(packet_type) + rb")(?![A-Za-z0-9])"
-    for match in re.finditer(rb"type\.ankama\.com/" + alias, stream):
+    pattern = re.compile(rb"type\.ankama\.com/" + alias)
+    for match in pattern.finditer(stream, max(0, after_offset + 1)):
         start = stream.rfind(b"\x0a", 0, match.start())
-        if start < 0:
+        if start <= after_offset:
             continue
         try:
             type_len, cursor = _varint(stream, start + 1)
@@ -1623,6 +1646,15 @@ def _fight_cast_requests(stream: bytes, *, current_build: bool = False) -> list[
         if spell_id and 0 <= cell < 560:
             requests.append({"offset": offset, "spell_id": spell_id, "cell": cell})
     return list(requests)
+
+
+def _movement_request_offset_38(stream: bytes) -> int | None:
+    if not stream:
+        return None
+    # GameMapMovementRequest carries the map in field 2 and the packed
+    # path in field 3. The same request is used in and out of combat.
+    return max((offset for offset, _, blob in _any_events(stream, b"jsr", complete_only=True)
+                if any((n, w) == (3, 2) and value for n, w, value in _fields(blob))), default=-1)
 
 
 def _fighter_position(value: bytes) -> dict[str, Any] | None:
@@ -2282,7 +2314,11 @@ def _fight_snapshot(events: list[dict[str, Any]], monsters: list[NetworkMember],
             challenge_proposals = list(event.get("challenges") or ())
         elif kind in {"challenge_added", "challenge_selected", "challenge_list", "challenge_targets"}:
             for challenge in event.get("challenges") or ():
-                challenges[int(challenge["id"])] = {**challenges.get(int(challenge["id"]), {}), **challenge}
+                ident = int(challenge["id"])
+                previous = challenges.get(ident, {})
+                if kind != "challenge_targets" and previous.get("targets") and not challenge.get("targets"):
+                    challenge = {**challenge, "targets": previous["targets"]}
+                challenges[ident] = {**previous, **challenge}
         elif kind == "challenge_result" and event.get("challenge_id") is not None:
             ident = int(event["challenge_id"])
             challenges[ident] = {**challenges.get(ident, {"id": ident}), "success": bool(event.get("success"))}
@@ -2740,6 +2776,45 @@ def _self_server_id(stream: bytes, character_id: int | None) -> int | None:
     return found
 
 
+class LiveFlowDecoder:
+    """Keep 3.8 reducer state for one TCP flow and decode only new envelopes."""
+
+    def __init__(self) -> None:
+        self._stream = b""
+        self._last_offset = -1
+        self._state = None
+
+    def decode(self, stream: bytes, client_stream: bytes, packets: int) -> NetworkScan:
+        from .network_scan_38 import CurrentBuildState, is_current_build, parse_current_build
+
+        if self._state is not None and not stream.startswith(self._stream):
+            # A capture reset or TCP reassembly can insert earlier bytes.
+            self._state = None
+            self._last_offset = -1
+        events = _any_events(stream, complete_only=True, after_offset=self._last_offset)
+        if self._state is None:
+            if not is_current_build(events):
+                return parse_streams(stream, client_stream, packets)
+            self._state = CurrentBuildState()
+        scan = parse_current_build(events, len(stream), packets, state=self._state)
+        if events:
+            self._last_offset = events[-1][0]
+        self._stream = stream
+
+        # Published observations are enriched by the dashboard and may
+        # outlive the next poll. Detach mutable state while sharing individual
+        # records in the append-only protocol and event histories.
+        snapshot = copy(scan)
+        for name in ("character", "inventory", "quests", "dialog", "storage", "interactives",
+                     "stated_elements", "spells", "shortcuts", "fight_loadouts", "fight_terrain"):
+            setattr(snapshot, name, deepcopy(getattr(scan, name)))
+        for name in ("protocol_events", "fight_events", "map_events"):
+            setattr(snapshot, name, list(getattr(scan, name)))
+        snapshot.fight_cast_requests = _fight_cast_requests(client_stream, current_build=True)
+        snapshot.movement_request_offset = _movement_request_offset_38(client_stream)
+        return snapshot
+
+
 def parse_streams(stream: bytes, client_stream: bytes = b"", packets: int = 0) -> NetworkScan:
     """Decode already reassembled server/client streams.
 
@@ -2753,6 +2828,7 @@ def parse_streams(stream: bytes, client_stream: bytes = b"", packets: int = 0) -
     if is_current_build(events):
         scan = parse_current_build(events, len(stream), packets)
         scan.fight_cast_requests = _fight_cast_requests(client_stream, current_build=True)
+        scan.movement_request_offset = _movement_request_offset_38(client_stream)
         return scan
     map_id, map_events, interactives, stated_elements = _map_events(stream)
     groups: list[NetworkGroup] = []
@@ -2884,6 +2960,7 @@ def scan_json(scan: NetworkScan) -> dict[str, Any]:
         "fight_players": [{"entity_id": p.entity_id, "name": p.name, "cell": p.cell} for p in scan.fight_players],
         "fight_events": scan.fight_events,
         "fight_cast_requests": scan.fight_cast_requests,
+        "movement_request_offset": scan.movement_request_offset,
         "placement_moves": scan.placement_moves,
         "fight_map_id": scan.fight_map_id,
         "fight_terrain": scan.fight_terrain,
@@ -2907,6 +2984,8 @@ def scan_json(scan: NetworkScan) -> dict[str, Any]:
             "cell": scan.character.cell,
             "server_id": scan.character.server_id,
             "characteristics": scan.character.characteristics,
+            "breed_id": scan.character.breed_id,
+            "appearance_skins": scan.character.appearance_skins,
         },
         "dialog": None if scan.dialog is None else {
             "actor_id": scan.dialog.actor_id, "message_id": scan.dialog.message_id,
@@ -2915,8 +2994,10 @@ def scan_json(scan: NetworkScan) -> dict[str, Any]:
         "craft": scan.craft,
         "storage": scan.storage,
         "market": scan.market,
+        "zone_bonuses": scan.zone_bonuses,
         "spells": scan.spells,
         "shortcuts": scan.shortcuts,
+        "fight_loadouts": scan.fight_loadouts,
         "quests": scan.quests,
         "achievements": scan.achievements,
         "inventory": {
@@ -2930,6 +3011,7 @@ def scan_json(scan: NetworkScan) -> dict[str, Any]:
         "jobs": [{"job_id": j.job_id, "level": j.level, "xp": j.xp,
                   "xp_floor": j.xp_floor, "xp_next": j.xp_next, "update_offset": j.update_offset} for j in scan.jobs],
         "profession_events": scan.profession_events,
+        "forgemage_result": scan.forgemage_result,
         # Keep the complete server message inventory visible to the UI/debugger.
         # Decoded reducers consume selected aliases; unknown aliases remain
         # inspectable by size and scalar fields instead of being discarded.

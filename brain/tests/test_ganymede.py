@@ -626,3 +626,33 @@ def test_collection_stops_precede_the_matching_turn_in():
     ]}
     assert collection_before_turn_in(guide, {"objectives": [delivery, last, first]}, 1) == first
     assert collection_before_turn_in({"route": guide["route"][:-1]}, {"objectives": [delivery, last, first]}, 1) is None
+
+
+def test_explicit_any_except_rule_is_bound_to_matching_live_reply_and_stop():
+    from dofus_brain.ganymede import guide_dialogue_exceptions
+
+    guide = {"route": [{"step": 4, "coords": [-56, 0], "instructions": [
+        {"text": "Première question : toutes les réponses sauf \"J’aime une autre couleur\"."}]}]}
+    options = [{"reply_id": 3594, "text": "« J'aime une autre couleur. »"},
+               {"reply_id": 3595, "text": "« Rouge ! »"}]
+    assert guide_dialogue_exceptions(guide, (-56, 0), options) == {3594}
+    assert not guide_dialogue_exceptions(guide, (-56, -1), options)
+    assert not guide_dialogue_exceptions(guide, (-56, 0), options[1:])
+
+
+def test_guide_reopens_only_the_local_npc_whose_dialogue_advanced_the_current_objective():
+    from dofus_brain.ganymede import guide_dialogue_resume_actor
+    from dofus_brain.world.state import Actor, WorldState
+
+    state = WorldState(map_id=42, coords=(5, 6), actors={
+        -20: Actor(-20, "npc", "River Warden", 52, metadata={"npc_id": 25}),
+        -21: Actor(-21, "npc", "Fisher", 53, metadata={"npc_id": 26}),
+    })
+    guide = {"route": [{"coords": [5, 6], "instructions": [{"npc": "river warden"}]}]}
+    quest = {"quest_id": 6, "step_id": 7}
+    objective = {"objective_id": 8, "map_id": 42, "protocol_observed": True}
+    attempt = {"map_id": 42, "npc_id": 25, "progress": {**quest, "objectives": [objective]},
+               "turns": [{"confirmed": True, "next_message_id": 11}]}
+    assert guide_dialogue_resume_actor(guide, state, quest, objective, [attempt]).id == -20
+    assert guide_dialogue_resume_actor(guide, state, quest, {**objective, "objective_id": 10}, [attempt]) is None
+    assert guide_dialogue_resume_actor(guide, state, quest, objective, [{**attempt, "npc_id": 26}]) is None

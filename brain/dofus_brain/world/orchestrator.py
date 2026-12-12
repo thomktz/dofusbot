@@ -107,9 +107,9 @@ class WorldToolRegistry:
             {"name": "use_inventory_item", "description": "Use one current inventory object by its live object UID.",
              "parameters": {"type": "object", "properties": {"object_uid": {"type": "integer"}},
                             "required": ["object_uid"], "additionalProperties": False}},
-            {"name": "equip_inventory_item", "description": "Move one current inventory object to a valid numeric equipment position (weapon 1, hat 6, cape 7, boots 5).",
+            {"name": "equip_inventory_item", "description": "Equip the exact live object UID. Omit position for items with a known unique slot, including companions.",
              "parameters": {"type": "object", "properties": {"object_uid": {"type": "integer"}, "position": {"type": "integer"}},
-                            "required": ["object_uid", "position"], "additionalProperties": False}},
+                            "required": ["object_uid"], "additionalProperties": False}},
             {"name": "cast_spell", "description": "Cast an available spell in the current player turn.",
              "parameters": {"type": "object", "properties": {"spell_id": {"type": "integer"}, "cell": {"type": "integer"}},
                             "required": ["spell_id", "cell"], "additionalProperties": False}},
@@ -191,21 +191,40 @@ class WorldToolRegistry:
             if not any(item.get("uid") == uid for item in self.state.inventory.get("objects", ())):
                 raise ValueError("object UID is not present in the current inventory")
         elif intent.action == "equip_inventory_item":
-            raw_position = intent.args.get("position", -1)
+            from .equipment_review import COMPANION_ITEM_TYPE, COMPANION_SLOT, TYPE_SLOT
+
+            if self.state.fight_phase != "out_of_fight":
+                raise ValueError("equipment can only be changed outside a fight")
+            uid = int(intent.args.get("object_uid", -1))
+            item = next((row for row in self.state.inventory.get("objects", ()) if row.get("uid") == uid), None)
+            if item is None:
+                raise ValueError("equipment object UID is not an item in the live bag")
+            item_type = item.get("type_id")
+            known_slot = COMPANION_SLOT if item_type == COMPANION_ITEM_TYPE else TYPE_SLOT.get(item_type)
+            raw_position = intent.args.get("position")
+            if raw_position is None:
+                if known_slot is None:
+                    raise ValueError("equipment position must be specified for this item type")
+                raw_position = known_slot
             if isinstance(raw_position, str) and not raw_position.isdecimal():
                 from ..textnorm import norm
                 aliases = {"weapon": 1, "arme": 1, "amulet": 0, "amulette": 0, "belt": 3, "ceinture": 3,
-                           "boots": 5, "bottes": 5, "hat": 6, "chapeau": 6, "cape": 7, "shield": 15, "bouclier": 15}
+                           "boots": 5, "bottes": 5, "hat": 6, "chapeau": 6, "cape": 7, "shield": 15, "bouclier": 15,
+                           "companion": COMPANION_SLOT, "compagnon": COMPANION_SLOT}
                 key = norm(raw_position).strip()
                 if key not in aliases:
                     raise ValueError(f"unknown equipment position {raw_position!r}")
-                intent = WorldIntent(intent.action, {**intent.args, "position": aliases[key]}, intent.reason)
-            uid, position = int(intent.args.get("object_uid", -1)), int(intent.args.get("position", -1))
-            if not any(item.get("uid") == uid and item.get("position") == 63
-                       for item in self.state.inventory.get("objects", ())):
-                raise ValueError("equipment object UID is not an item in the live bag")
+                raw_position = aliases[key]
+            position = int(raw_position)
             if position not in set(range(0, 17)) | set(range(20, 41)):
                 raise ValueError("inventory position is not a valid equipment position")
+            if known_slot is not None and position != known_slot:
+                raise ValueError("requested equipment position does not match the live item type")
+            if position == COMPANION_SLOT and item_type != COMPANION_ITEM_TYPE:
+                raise ValueError("the companion slot requires a companion sign")
+            if item.get("position") not in {63, position}:
+                raise ValueError("equipment object UID is not an item in the live bag")
+            return WorldIntent(intent.action, {**intent.args, "object_uid": uid, "position": position}, intent.reason)
         elif intent.action == "cast_spell":
             spell_id, cell = int(intent.args.get("spell_id", -1)), int(intent.args.get("cell", -1))
             spell = next((spell for spell in self.state.spells if spell.get("spell_id") == spell_id), None)

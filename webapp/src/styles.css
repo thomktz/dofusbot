@@ -1159,3 +1159,32 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   .quest-workbench .guide-library-list { max-height: 175px; }
   .quest-workbench .guide-library-detail { max-height: none; }
 }
+.zone-bonuses-filters { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.zone-bonuses-filters label { display: inline-flex; gap: .4rem; align-items: center; }
+.zone-bonuses-filters input[type=number] { width: 4.5rem; }
+.zone-bonuses-table { max-height: 20rem; overflow: auto; margin-top: .75rem; }
+.zone-bonuses-table table { width: 100%; text-align: left; }
+.zone-bonuses-table th, .zone-bonuses-table td { padding: .3rem .5rem; }
+.zone-bonuses-table th:nth-child(n+2), .zone-bonuses-table td:nth-child(n+2) { text-align: right; white-space: nowrap; }
+
+.metiers-workspace { display: grid; gap: 1rem; min-width: 0; }
+.metiers-form, .metiers-plan { display: grid; gap: .9rem; }
+.metiers-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .55rem; }
+.metiers-job { display: grid; gap: .5rem; border: 1px solid var(--border, #293343); border-radius: .45rem; padding: .6rem; }
+.metiers-job-title, .metiers-job label, .metiers-bar { display: flex; justify-content: space-between; align-items: center; gap: .55rem; }
+.metiers-job-title strong { overflow-wrap: anywhere; }
+.metiers-job-title .mono { white-space: nowrap; }
+.metiers-job label { font-size: .8rem; }
+.metiers-job input { width: 4.1rem; }
+.metiers-job progress { width: 100%; height: .3rem; accent-color: #83bcca; }
+.metiers-bar { flex-wrap: wrap; }
+.metiers-make:not(:disabled) { border-color: #83bcca; }
+.metiers-targets { display: flex; flex-wrap: wrap; gap: .4rem; }
+.metiers-stock summary { cursor: pointer; }
+.metiers-stock ul { columns: 12rem; margin-bottom: 0; }
+.metiers-steps { border-top: 1px solid var(--border, #293343); padding-top: .5rem; }
+.metiers-steps h3 { margin: .85rem 0 .45rem; }
+.metiers-steps p { margin: .5rem 0; line-height: 1.5; }
+.metiers-step { display: flex; align-items: flex-start; gap: .55rem; padding: .35rem 0; line-height: 1.4; }
+.metiers-step input { margin-top: .2rem; }
+.metiers-step input:checked + span { opacity: .58; text-decoration: line-through; }

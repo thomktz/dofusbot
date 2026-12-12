@@ -57,6 +57,32 @@ def test_foreground_pid_input_does_not_resolve_accessibility_handle(monkeypatch)
     assert backend.front == DOFUS_PID
 
 
+def test_shared_text_action_pastes_spans_with_real_enter_and_tab():
+    from contextlib import contextmanager
+
+    from dofus_control.keys import MODIFIER_FLAGS, NAMED_KEYS, resolve_key
+
+    ctl, backend = make(keyboard_layout="us")
+    paste = []
+
+    @contextmanager
+    def temporary_pasteboard(text):
+        paste.append(("set", text))
+        try:
+            yield True
+        finally:
+            paste.append(("restore", text))
+
+    backend.temporary_pasteboard = temporary_pasteboard
+    ctl.execute_for_pid(DOFUS_PID, {"kind": "type", "text": "La Canne Hête\r\nFer\tBlé"})
+    assert paste == [(transition, text) for text in ("La Canne Hête", "Fer", "Blé")
+                     for transition in ("set", "restore")]
+    downs = [event for event in backend.events if event[0] == "key" and event[2] is True]
+    keycodes = [(event[1], event[3]) for event in downs]
+    assert keycodes.count((resolve_key("v", "us").keycode, MODIFIER_FLAGS["cmd"])) == 3
+    assert (NAMED_KEYS["enter"], 0) in keycodes and (NAMED_KEYS["tab"], 0) in keycodes
+
+
 def test_find_window_title_via_ax_when_cg_titles_missing():
     b = FakeBackend()
     b.add_window(1, 5, "TextEdit", Rect(0, 0, 500, 500), title=None)
@@ -398,6 +424,25 @@ def test_combined_cast_sends_control_chord_before_targeting():
     ctl.execute_combat_cast_for_pid(DOFUS_PID, '5', 400, 300, lambda: None, modifiers=['ctrl'])
     keys = [(event[1], event[2], event[3]) for event in backend.kinds('key')]
     assert keys == [(59, True, 0x40000), (23, True, 0x40000), (23, False, 0x40000), (59, False, 0)]
+
+
+def test_combined_cast_retries_ignored_activation_before_sending_input(monkeypatch):
+    ctl, backend = make()
+    backend.front = 200
+    activate = backend.activate
+    attempts = []
+
+    def activate_after_retry(pid, handle):
+        assert not backend.kinds("key")
+        attempts.append(pid)
+        if len(attempts) == 2:
+            return activate(pid, handle)
+        return False
+
+    monkeypatch.setattr(backend, "activate", activate_after_retry)
+    ctl.execute_combat_cast_for_pid(DOFUS_PID, 'o', 400, 300, lambda: None)
+    assert attempts == [DOFUS_PID, DOFUS_PID]
+    assert backend.kinds("key")
 
 
 def test_combined_cast_refuses_stale_target_before_mouse_down():

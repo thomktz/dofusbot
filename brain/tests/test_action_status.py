@@ -43,6 +43,12 @@ def test_native_cast_accepts_a_trigger_only_after_the_matching_outbound_request(
     assert Hub._native_pending_transition(pending, {"fight_events": events, "fight_cast_requests": [request]}, state)
     assert not Hub._native_pending_transition(pending, {"fight_events": events,
                                                        "fight_cast_requests": [{**request, "cell": 242}]}, state)
+    receipts = []
+    pending.confirm_cast = receipts.append
+    Hub._record_native_cast_receipt(pending, {"fight_events": events})
+    assert not receipts
+    Hub._record_native_cast_receipt(pending, {"fight_events": events, "fight_cast_requests": [request]})
+    assert receipts == [events[0]]
 
 
 def test_unsubmitted_cast_replans_only_with_the_same_live_turn_and_no_new_request():
@@ -70,6 +76,43 @@ def test_unsubmitted_cast_replans_only_with_the_same_live_turn_and_no_new_reques
     assert Hub._recover_unsubmitted_fight_cast(hub, pending)
     assert hub._auto_fight.missed_casts == {("Tir de Repli", 325)}
     assert scheduled == [hub._schedule_auto_fight]
+
+
+def test_unsubmitted_move_refunds_only_its_reservation_and_excludes_the_destination():
+    from types import SimpleNamespace
+
+    from dofus_brain.server import Hub, NativeAutoFight, NativePendingAction
+
+    pending = NativePendingAction("fight_move", {"fight_action": "move", "actor_id": -1, "cell": 368},
+                                  {"fight_turn": 38, "client_port": 4321, "movement_request_offset": 61,
+                                   "fighter_cells": {"-1": 398}, "pm_spent": 1, "last_action_was_move": False},
+                                  dispatch_finished_at=1)
+    fighter = {"id": -1, "cell": 398}
+    snapshot = {"flow": {"client_port": 4321}, "movement_request_offset": 61,
+                "fight": {"active": True, "phase": "turn", "turn": 38, "actor_id": -1, "fighters": [fighter]}}
+    session = SimpleNamespace(pm_spent=3, turn_start_pm=4, last_action_was_move=True)
+    auto = NativeAutoFight(enabled=True, turn_token=(38, -1), session=session)
+    records = []
+    hub = SimpleNamespace(_auto_fight=auto, _selected_result=lambda: snapshot,
+                          _network_status={"state": "listening"},
+                          _combat_debug=SimpleNamespace(record=lambda _, row: records.append(row)),
+                          bus=SimpleNamespace(log=lambda *_: None),
+                          _schedule_auto_fight=lambda: None, _send_network=lambda: None)
+
+    assert Hub._recover_unconfirmed_fight_move(hub, pending)
+    assert (session.pm_spent, session.last_action_was_move, auto.missed_moves) == (1, False, {368})
+    assert records[-1]["status"] == "not_submitted"
+
+    for offset, cell in [(62, 398), (None, 398), (61, 384)]:
+        snapshot["movement_request_offset"], fighter["cell"] = offset, cell
+        session.pm_spent, session.last_action_was_move = 3, True
+        auto.missed_moves.clear()
+        assert Hub._recover_unconfirmed_fight_move(hub, pending)
+        assert session.pm_spent >= session.turn_start_pm and not auto.missed_moves
+        assert records[-1]["status"] == "unconfirmed"
+
+    snapshot["flow"]["client_port"] = 4322
+    assert not Hub._recover_unconfirmed_fight_move(hub, pending)
 
 
 def test_end_turn_confirms_when_complete_cycle_arrives_in_one_update():
@@ -123,6 +166,24 @@ def test_moved_pack_is_replanned_only_after_approach_reaches_old_cell():
     assert not Hub._attack_target_moved(pending, payload, WorldState.from_scan(payload))
 
 
+def test_attack_retry_recognizes_confirmed_walk_without_combat():
+    from dofus_brain.server import Hub, NativePendingAction
+
+    pending = NativePendingAction("attack_monster_group",
+                                  {"group_id": -20, "target_cell": 339, "map_id_at_attack": 123},
+                                  {"map_last_offset": 80, "client_port": 9000})
+    pack = {"entity_id": -20, "cell": 339}
+    result = {"map_id": 123, "character": {"entity_id": 10, "cell": 339}, "groups": [pack],
+              "flow": {"client_port": 9000}, "fight": {"active": False}, "map_events": [
+                  {"kind": "movement", "actor_id": 10, "end_cell": 339, "offset": 81},
+              ]}
+    assert Hub._attack_click_only_walked(pending, result)
+    assert not Hub._attack_click_only_walked(pending, {**result, "fight": {"active": True}})
+    assert not Hub._attack_click_only_walked(pending, {**result, "map_events": []})
+    pack["cell"] = 340
+    assert not Hub._attack_click_only_walked(pending, result)
+
+
 def test_hunt_is_only_counted_after_confirmed_combat():
     from types import SimpleNamespace
     from dofus_brain.server import Hub
@@ -142,6 +203,29 @@ def test_hunt_is_only_counted_after_confirmed_combat():
     assert "pending_hunt" not in run.job_spec and saved == [run]
 
 
+def test_fight_after_map_change_does_not_consume_original_pack():
+    from types import SimpleNamespace
+    from dofus_brain.server import Hub, NativePendingAction
+    from dofus_brain.world.goal_runner import AgentGoalRun
+    from dofus_brain.world.state import WorldState
+
+    hub = object.__new__(Hub)
+    hub._agent_goal_store = SimpleNamespace(save=lambda _: None)
+    selection = {"entity_id": -20, "map_id": 123, "signature": "old pack", "source_map_offset": 100}
+    run = AgentGoalRun(0, "farm mobs", job_kind="farming",
+                       job_spec={"target_kind": "monster", "pending_hunt": selection})
+    result = {"map_id": 456, "character": {"entity_id": 10},
+              "map_events": [{"kind": "map_snapshot", "map_id": 456, "offset": 101}]}
+    pending = NativePendingAction("attack_monster_group",
+                                  {"group_id": -20, "target_cell": 430, "map_id_at_attack": 123},
+                                  {"map_last_offset": 100})
+    assert Hub._attack_target_moved(pending, result, WorldState.from_scan(result))
+    hub._commit_pending_hunt(run, result)
+    assert not run.job_spec.get("map_memory")
+    assert run.job_spec["active_farm_fight"]["map_id"] == 456
+    assert run.job_spec["active_farm_fight"]["entity_id"] is None
+
+
 def test_two_live_packs_with_same_composition_are_distinct():
     from dofus_brain.server import Hub
     hub = object.__new__(Hub)
@@ -151,6 +235,21 @@ def test_two_live_packs_with_same_composition_are_distinct():
         {"entity_id": -2, "cell": 200, "signature": "same", "total_level": 6},
     ])
     assert reason is None and pack["entity_id"] == -2
+
+
+def test_farming_prefers_pack_nearest_explicit_target_within_the_updated_ceiling():
+    from dofus_brain.server import Hub
+    hub = object.__new__(Hub)
+    job = {"target_kind": "monster", "preferred_total_level": 174,
+           "user_max_total_level": 174, "min_pack_size": 2, "max_pack_size": 4}
+    result = {"map_id": 123, "character": {"level": 87, "cell": 100}}
+    packs = [{"entity_id": -1, "cell": 101, "members": 4, "total_level": 150},
+             {"entity_id": -2, "cell": 110, "members": 2, "total_level": 170},
+             {"entity_id": -3, "cell": 112, "members": 3, "total_level": 174},
+             {"entity_id": -4, "cell": 120, "members": 4, "total_level": 175}]
+    assert hub._choose_hunt_pack(job, result, packs) == (packs[2], None)
+    job["user_max_total_level"] = 169
+    assert hub._choose_hunt_pack(job, result, packs) == (packs[0], None)
 
 
 def test_monster_farming_prefers_biggest_safe_pack_in_any_region():
@@ -447,19 +546,20 @@ def test_all_native_actions_have_bounded_dispatch_before_confirmation():
 
 def test_unconfirmed_combat_move_replans_without_movement_only_on_same_live_turn():
     from types import SimpleNamespace
-    from dofus_brain.server import Hub, NativePendingAction
+    from dofus_brain.server import Hub, NativeAutoFight, NativePendingAction
     hub = object.__new__(Hub)
     session = SimpleNamespace(pm_spent=1, turn_start_pm=4, last_action_was_move=False)
-    hub._auto_fight = SimpleNamespace(enabled=True, session=session, status=None, detail=None)
+    hub._auto_fight = NativeAutoFight(enabled=True, session=session, turn_token=(7, 42))
     hub._network_status = {"state": "listening"}
     fight = {"active": True, "phase": "turn", "actor_id": 42, "turn": 7}
-    hub._selected_result = lambda: {"fight": fight}
+    hub._selected_result = lambda: {"fight": fight, "flow": {"client_port": 4321}}
     hub._combat_debug = SimpleNamespace(record=lambda *args: None)
     hub.bus = SimpleNamespace(log=lambda *args: None)
     called = []
     hub._schedule_auto_fight = lambda: called.append(True)
     hub._send_network = lambda: None
-    pending = NativePendingAction("fight_move", {"actor_id": 42, "cell": 258}, {"fight_turn": 7})
+    pending = NativePendingAction("fight_move", {"actor_id": 42, "cell": 258},
+                                  {"fight_turn": 7, "client_port": 4321})
     assert hub._recover_unconfirmed_fight_move(pending)
     assert session.pm_spent >= 4 and session.last_action_was_move and called
     fight["turn"] = 8
@@ -498,6 +598,27 @@ def test_family_farming_accepts_large_all_piou_packs_and_rejects_mixed_species()
     assert assessed[0]["risk"] != "high_risk" and assessed[0]["fight_ready"]
     assert hub._choose_hunt_pack(job, result, assessed)[0]["entity_id"] == -1
     assert hub._choose_hunt_pack(job, result, assessed[1:])[0] is None
+
+
+def test_farming_prefers_visible_priority_monsters_even_in_smaller_packs():
+    from dofus_brain.server import Hub
+    from dofus_brain.world.offline_planning import pack_assessment
+
+    hub = object.__new__(Hub)
+    job = {"target_kind": "monster", "min_pack_size": 4, "priority_monsters": ["Rose Obscure"]}
+    character = {"level": 81, "hp": 100, "hp_max": 100}
+    groups = [
+        {"entity_id": -1, "cell": 55, "members": [{"name": "Rose Obscure", "level": 23}]},
+        {"entity_id": -2, "cell": 56, "members": [{"name": "Tournesol Sauvage", "level": 16}] * 6},
+        {"entity_id": -3, "cell": 57, "members": [{"name": "Rose Démoniaque", "level": 16}]},
+    ]
+    result = {"map_id": 123, "character": character, "groups": groups}
+    assessed = [pack_assessment(character, group) for group in groups]
+    assert hub._choose_hunt_pack(job, result, assessed)[0]["entity_id"] == -1
+    assert hub._choose_hunt_pack(job, result, assessed[1:])[0]["entity_id"] == -2
+    assert hub._choose_hunt_pack(job, result, assessed[2:])[0] is None
+
+
 def test_quest_travel_logs_one_confirmation_at_the_final_destination():
     from types import SimpleNamespace
     from dofus_brain.server import Hub, NativePendingAction

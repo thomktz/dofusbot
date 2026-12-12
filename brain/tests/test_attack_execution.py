@@ -1,3 +1,5 @@
+import pytest
+
 from dofus_brain.world.attack_execution import AttackExecutor
 from dofus_brain.world.state import Actor, WorldState
 
@@ -53,6 +55,23 @@ def test_attack_refuses_any_non_full_or_unconfirmed_health():
     assert transport.attacks == []
 
 
+@pytest.mark.parametrize("threshold", [90, 95])
+def test_fast_farming_uses_the_same_strict_health_threshold_for_planning_and_attack(threshold):
+    from dofus_brain.world.offline_planning import pack_assessment
+
+    executor, transport = AttackExecutor(), Transport()
+    live = state()
+    for hp in (None, 10 * threshold - 1, 10 * threshold):
+        live.character = {"hp": hp, "hp_max": 1000}
+        assert not pack_assessment(live.character, {}, fight_hp_percent=threshold)["fight_ready"]
+        with pytest.raises(ValueError):
+            executor.attack(live, -5, transport, fight_hp_percent=threshold)
+    live.character["hp"] = 10 * threshold + 1
+    assert pack_assessment(live.character, {}, fight_hp_percent=threshold)["fight_ready"]
+    executor.attack(live, -5, transport, fight_hp_percent=threshold)
+    assert transport.attacks == [-5]
+
+
 def test_native_attack_waits_for_post_fight_dismissal_and_refreshes_pack():
     import asyncio
     from types import SimpleNamespace
@@ -68,7 +87,8 @@ def test_native_attack_waits_for_post_fight_dismissal_and_refreshes_pack():
         result = {"map_id": 10, "fight": {"active": False}, "groups": [{"entity_id": -5, "cell": 100}]}
         hub._selected_result = lambda: result
         clicks = []
-        async def click(cell, reason, *, clear_player=True):
+        async def click(cell, reason, *, clear_player=True, target_pack_id=None):
+            assert target_pack_id == -5
             clicks.append(cell)
         hub.click_cell = click
         ready = asyncio.Event()
@@ -301,3 +321,33 @@ def test_raised_transition_detects_a_mounted_player_above_the_old_cell_limit():
     assert player_obscures_screen_point(state, grid, aim)
     state.character["cell"] = 301
     assert not player_obscures_screen_point(state, grid, aim)
+
+
+
+def test_monster_pack_occlusion_uses_live_elevated_anchor_for_walk_clicks():
+    from dofus_brain.game.grid import Grid
+    from dofus_brain.server import monster_pack_covers_point, world_cell_point
+
+    current = state()
+    grid = Grid()
+    height = [0] * grid.n_cells
+    height[100] = 86
+    payload = {"map_id": 10, "terrain": {"map_id": 10, "movement_floors": height}}
+    x, y = world_cell_point(grid, payload, 100)
+    assert monster_pack_covers_point(grid, payload, current, (x, y))
+    assert not monster_pack_covers_point(grid, payload, current, (x + .42 * grid.cw, y))
+    assert not monster_pack_covers_point(grid, payload, current, grid.center(100))
+    current.actors[-5].cell = 101
+    assert not monster_pack_covers_point(grid, payload, current, (x, y))
+
+
+def test_native_attack_never_clicks_an_anchor_shared_by_two_live_packs():
+    from dofus_brain.game.grid import Grid
+    from dofus_brain.server import MonsterPackUnavailable, monster_pack_click_inset
+
+    current = state()
+    current.actors[-6] = Actor(-6, "monster_group", cell=100)
+    with pytest.raises(MonsterPackUnavailable, match="another live sprite"):
+        monster_pack_click_inset(Grid(), {"map_id": 10}, current, -5, 100)
+    current.actors[-6].cell = 101
+    assert monster_pack_click_inset(Grid(), {"map_id": 10}, current, -5, 100) == (0., 0.)
